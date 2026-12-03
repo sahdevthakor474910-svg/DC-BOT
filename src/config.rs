@@ -19,12 +19,36 @@ pub struct AppConfig {
     /// Google Gemini API key — used for DMC: Peak of Combat screenshot analysis.
     /// Optional: feature is silently disabled when absent.
     pub gemini_api_key: String,
+    /// Optional Telegram Bot Token (from @BotFather) for auto-posting videos to a Telegram channel.
+    pub telegram_bot_token: String,
+    /// Optional Telegram Channel ID or @username (e.g. `@mychannel` or `-1001234567890`).
+    pub telegram_channel_id: String,
+    /// Optional Cloudflare Worker media proxy URL (e.g. `https://proxy.workers.dev/?url=`)
+    /// so Telegram can download Referer-protected MP4s directly with 0 MB Render bandwidth.
+    pub telegram_media_proxy_url: String,
+    /// Allow routing Telegram video fetches through Render's `/stream/video.mp4` when no Cloudflare Worker
+    /// proxy is configured (`false` by default to protect Render's 5 GB monthly bandwidth limit).
+    pub telegram_use_render_stream: bool,
 }
 
 impl AppConfig {
+    /// Returns true when both `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHANNEL_ID` are configured.
+    pub fn telegram_enabled(&self) -> bool {
+        !self.telegram_bot_token.is_empty() && !self.telegram_channel_id.is_empty()
+    }
+
     /// Load config from environment, returning a descriptive error for any
     /// missing required variable.
     pub fn from_env() -> Result<Self> {
+        let clean_env = |key: &str| -> String {
+            env::var(key)
+                .unwrap_or_default()
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_string()
+        };
+
         Ok(Self {
             discord_token: env::var("DISCORD_TOKEN")
                 .context("Missing required env var DISCORD_TOKEN")?
@@ -60,7 +84,13 @@ impl AppConfig {
             }
             .trim_end_matches('/')
             .to_string(),
-            gemini_api_key: env::var("GEMINI_API_KEY").unwrap_or_default(),
+            gemini_api_key: clean_env("GEMINI_API_KEY"),
+            telegram_bot_token: clean_env("TELEGRAM_BOT_TOKEN"),
+            telegram_channel_id: clean_env("TELEGRAM_CHANNEL_ID"),
+            telegram_media_proxy_url: clean_env("TELEGRAM_MEDIA_PROXY_URL"),
+            telegram_use_render_stream: env::var("TELEGRAM_USE_RENDER_STREAM")
+                .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+                .unwrap_or(false),
         })
     }
 }

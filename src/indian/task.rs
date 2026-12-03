@@ -8,11 +8,16 @@ use tracing::{error, info, warn};
 
 use crate::data::Data;
 use crate::db::queries;
+use crate::telegram::client::{TelegramClient, TelegramPostItem};
 use super::client::{is_northeast_text, strip_title_emojis, IndianClient, INDIAN_SEARCHES};
 use super::models::IndianVideo;
 
 /// In-memory LRU / FIFO set of recently posted video IDs and titles to guarantee NO duplicate or repetitive posts
 static RECENT_POSTED: LazyLock<RwLock<HashSet<String>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
+
+/// Separate in-memory deduplication set for Telegram channel posts
+static RECENT_TELEGRAM_POSTED: LazyLock<RwLock<HashSet<String>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
 
 /// Single tick exposed for `/admin force-refresh` and `/post`.
@@ -100,6 +105,9 @@ pub async fn run(data: Data, http: Arc<serenity::Http>) {
         if let Err(e) = queries::prune_old_seen_indian(&data.db, 90).await {
             warn!("Could not prune seen_indian: {}", e);
         }
+        if let Err(e) = queries::prune_old_seen_telegram(&data.db, 90).await {
+            warn!("Could not prune seen_telegram: {}", e);
+        }
 
         tokio::time::sleep(Duration::from_secs(20 * 60)).await;
     }
@@ -132,6 +140,161 @@ async fn tick_with_query(
     post_videos(data, http, client, &videos, force).await
 }
 
+async fn resolve_verified_mp4(client: &IndianClient, video: &IndianVideo) -> Option<String> {
+    if let Some(mp4) = &video.direct_mp4 {
+        if mp4.starts_with("http") {
+            return Some(mp4.clone());
+        }
+        return None;
+    }
+    match client.get_mp4_url(&video.url).await {
+        Ok(mp4) if mp4.starts_with("http") && (mp4.contains(".mp4") || mp4.contains(".m3u8")) => Some(mp4),
+        _ => {
+            warn!("Skipping unverified/non-video Indian entry: {} ({})", video.title, video.url);
+            None
+        }
+    }
+}
+
+fn build_video_metadata(data: &Data, video: &IndianVideo) -> (&'static str, String, String) {
+    let views_str = match &video.views {
+        serde_json::Value::Number(n) => format_views(n.as_u64().unwrap_or(0)),
+        serde_json::Value::String(s) => {
+            if s.ends_with('K') || s.ends_with('M') || s.ends_with('B') || s.ends_with('%') {
+                s.clone()
+            } else if let Ok(n) = s.parse::<u64>() {
+                format_views(n)
+            } else if !s.is_empty() {
+                s.clone()
+            } else {
+                "N/A".to_string()
+            }
+        }
+        _ => "N/A".to_string(),
+    };
+
+    let lower_title = video.title.to_lowercase();
+    let tag_name = if video.title.contains("🏔️") || is_northeast_text(&lower_title, &video.url) {
+        "🏔️ North-East MMS"
+    } else if video.title.contains("🎓")
+        || lower_title.contains("college")
+        || lower_title.contains("campus")
+        || lower_title.contains("hostel")
+    {
+        "🎓 College MMS"
+    } else if video.title.contains("📱")
+        || lower_title.contains("baddie")
+        || lower_title.contains("snapchat")
+        || lower_title.contains("chamet")
+        || lower_title.contains("video call")
+        || lower_title.contains("disappearing")
+        || lower_title.contains("instagram")
+    {
+        "📱 Gen-Z / Selfie MMS"
+    } else {
+        "💑 Girlfriend MMS"
+    };
+
+    let play_url = format!(
+        "{}/play?url={}&source=indian&title={}",
+        data.config.public_url,
+        crate::web::encode_hex(&video.url),
+        url::form_urlencoded::byte_serialize(video.title.as_bytes()).collect::<String>()
+    );
+
+    (tag_name, views_str, play_url)
+}
+
+async fn post_to_telegram(
+    data: &Data,
+    client: &IndianClient,
+    videos: &[IndianVideo],
+    force: bool,
+) -> usize {
+    let Some(tg_client) = TelegramClient::from_config(&data.config) else {
+        return 0;
+    };
+
+    let mut posted_tg = 0usize;
+    for video in videos {
+        if posted_tg >= 2 {
+            break;
+        }
+
+        let item_id = video.id.trim().to_lowercase();
+        let clean_title = strip_title_emojis(&video.title).to_lowercase();
+
+        if !force {
+            if let Ok(recent) = RECENT_TELEGRAM_POSTED.read() {
+                if recent.contains(&item_id) || recent.contains(&clean_title) {
+                    continue;
+                }
+            }
+            match queries::is_telegram_seen(&data.db, &video.id).await {
+                Ok(true) => continue,
+                Err(e) => {
+                    error!("DB error checking seen_telegram: {}", e);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        let Some(resolved_mp4) = resolve_verified_mp4(client, video).await else {
+            continue;
+        };
+
+        let (tag_name, views_str, play_url) = build_video_metadata(data, video);
+
+        // Only pre-download <= 8MB bytes when no Cloudflare Worker proxy / Render stream is set
+        let preloaded = if data.config.telegram_media_proxy_url.is_empty()
+            && !data.config.telegram_use_render_stream
+            && !resolved_mp4.contains(".m3u8")
+        {
+            client
+                .download_bytes_under_limit(&resolved_mp4, 8 * 1024 * 1024)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+
+        let tg_item = TelegramPostItem {
+            id: &video.id,
+            title: &video.title,
+            tag: tag_name,
+            date_str: &video.date_str,
+            views_str: &views_str,
+            thumb_url: &video.default_thumb,
+            mp4_url: &resolved_mp4,
+            play_url: &play_url,
+            preloaded_bytes: preloaded.as_deref(),
+        };
+
+        match tg_client.post_item(&tg_item).await {
+            Ok(()) => {
+                if let Ok(mut recent) = RECENT_TELEGRAM_POSTED.write() {
+                    recent.insert(item_id);
+                    recent.insert(clean_title);
+                    if recent.len() > 1000 {
+                        recent.clear();
+                    }
+                }
+                if let Err(e) = queries::mark_telegram_seen(&data.db, &video.id).await {
+                    error!("DB error marking seen_telegram: {}", e);
+                }
+                posted_tg += 1;
+            }
+            Err(e) => {
+                error!("Failed to post video {} to Telegram: {:#}", video.id, e);
+            }
+        }
+    }
+
+    posted_tg
+}
+
 async fn post_videos(
     data: &Data,
     http: &Arc<serenity::Http>,
@@ -139,6 +302,9 @@ async fn post_videos(
     videos: &[IndianVideo],
     force: bool,
 ) -> Result<usize> {
+    // Post once per video to Telegram (independent of Discord guild count)
+    let tg_total = post_to_telegram(data, client, videos, force).await;
+
     let configs = queries::get_all_guild_configs(&data.db).await?;
 
     // Deduplicate target channels so a channel is NEVER posted to twice in the same tick across guilds
@@ -155,10 +321,10 @@ async fn post_videos(
         .collect();
 
     if relevant.is_empty() {
-        return Ok(0);
+        return Ok(tg_total);
     }
 
-    let mut total = 0usize;
+    let mut total = tg_total;
 
     for cfg in relevant {
         let channel_id_str = cfg.indian_channel_id.as_ref().unwrap();
@@ -202,48 +368,11 @@ async fn post_videos(
             }
 
             // Anti-clickbait verification: ensure a real playable MP4 URL exists BEFORE posting
-            let resolved_mp4 = if let Some(mp4) = &video.direct_mp4 {
-                if mp4.starts_with("http") {
-                    mp4.clone()
-                } else {
-                    continue;
-                }
-            } else {
-                match client.get_mp4_url(&video.url).await {
-                    Ok(mp4) if mp4.starts_with("http") && (mp4.contains(".mp4") || mp4.contains(".m3u8")) => mp4,
-                    _ => {
-                        warn!("Skipping unverified/non-video Indian entry: {} ({})", video.title, video.url);
-                        continue;
-                    }
-                }
+            let Some(resolved_mp4) = resolve_verified_mp4(client, video).await else {
+                continue;
             };
 
-            let views_str = match &video.views {
-                serde_json::Value::Number(n) => format_views(n.as_u64().unwrap_or(0)),
-                serde_json::Value::String(s) => {
-                    if s.ends_with('K') || s.ends_with('M') || s.ends_with('B') || s.ends_with('%') {
-                        s.clone()
-                    } else if let Ok(n) = s.parse::<u64>() {
-                        format_views(n)
-                    } else if !s.is_empty() {
-                        s.clone()
-                    } else {
-                        "N/A".to_string()
-                    }
-                }
-                _ => "N/A".to_string(),
-            };
-
-            let lower_title = video.title.to_lowercase();
-            let tag_name = if video.title.contains("🏔️") || is_northeast_text(&lower_title, &video.url) {
-                "🏔️ North-East MMS"
-            } else if video.title.contains("🎓") || lower_title.contains("college") || lower_title.contains("campus") || lower_title.contains("hostel") {
-                "🎓 College MMS"
-            } else if video.title.contains("📱") || lower_title.contains("baddie") || lower_title.contains("snapchat") || lower_title.contains("chamet") || lower_title.contains("video call") || lower_title.contains("disappearing") || lower_title.contains("instagram") {
-                "📱 Gen-Z / Selfie MMS"
-            } else {
-                "💑 Girlfriend MMS"
-            };
+            let (tag_name, views_str, play_url) = build_video_metadata(data, video);
 
             let date_part = if !video.date_str.is_empty() {
                 format!("📅 {} • ", video.date_str)
@@ -254,13 +383,6 @@ async fn post_videos(
             let footer = format!(
                 "{} • {}👁️ {}",
                 tag_name, date_part, views_str
-            );
-
-            let play_url = format!(
-                "{}/play?url={}&source=indian&title={}",
-                data.config.public_url,
-                crate::web::encode_hex(&video.url),
-                url::form_urlencoded::byte_serialize(video.title.as_bytes()).collect::<String>()
             );
 
             let mut embed = serenity::CreateEmbed::new()

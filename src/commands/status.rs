@@ -52,6 +52,11 @@ pub async fn status(ctx: Context<'_>) -> Result<(), Error> {
     let safe_mode_status = if cfg.safe_mode_enabled { "🛡️ **Enabled** (PG Clean)" } else { "⚡ **Disabled** (Savage Raw)" };
     let sassy_status = if cfg.sassy_mode_enabled { "💅 **Enabled** (Flirty & Cheesy)" } else { "🖤 Disabled" };
     let response_status = if cfg.bot_response_enabled { "🟢 Enabled" } else { "🔴 Disabled (Silent)" };
+    let telegram_status = if ctx.data().config.telegram_enabled() {
+        format!("🟢 Active (`{}`)", ctx.data().config.telegram_channel_id)
+    } else {
+        "🔴 Disabled".to_string()
+    };
 
     let interval_secs = cfg.posting_interval_secs;
     let interval_label = if interval_secs < 120 {
@@ -79,6 +84,7 @@ pub async fn status(ctx: Context<'_>) -> Result<(), Error> {
         .field("🇮🇳 Indian Viral MMS", ch(cfg.indian_channel_id.as_ref()),        true)
         .field("🌶️ OK.XXX",           ch(cfg.okxxx_channel_id.as_ref()),         true)
         .field("🔥 XNXX",              ch(cfg.xnxx_channel_id.as_ref()),          true)
+        .field("📱 Telegram Channel",  telegram_status,                          true)
         // ── Settings & Features ──────────────────────────────────────────────
         .field("⏱️ Meme Interval",    interval_label,                            true)
         .field("⚡ Auto-React",        react_status,                             true)

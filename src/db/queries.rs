@@ -1015,6 +1015,40 @@ pub async fn prune_old_seen_indian(db: &SqlitePool, days: i64) -> Result<u64> {
     Ok(result.rows_affected())
 }
 
+// ────────────────────────────────────────────────────────────────────────────
+// 📱 Telegram deduplication helpers
+// ────────────────────────────────────────────────────────────────────────────
+
+pub async fn is_telegram_seen(db: &SqlitePool, video_id: &str) -> Result<bool> {
+    let row = sqlx::query(
+        "SELECT 1 FROM seen_telegram WHERE video_id = ? LIMIT 1",
+    )
+    .bind(video_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.is_some())
+}
+
+pub async fn mark_telegram_seen(db: &SqlitePool, video_id: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO seen_telegram (video_id) VALUES (?)",
+    )
+    .bind(video_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn prune_old_seen_telegram(db: &SqlitePool, days: i64) -> Result<u64> {
+    let result = sqlx::query(
+        "DELETE FROM seen_telegram WHERE seen_at < strftime('%s','now') - ? * 86400",
+    )
+    .bind(days)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 pub async fn set_hanime_channel(db: &SqlitePool, guild_id: &str, channel_id: Option<&str>) -> Result<()> {
     sqlx::query(
         "INSERT INTO guild_config (guild_id, hanime_channel_id) VALUES (?, ?) \
@@ -1106,6 +1140,7 @@ pub async fn clear_guild_seen_cache(db: &SqlitePool, guild_id: &str) -> Result<(
     sqlx::query("DELETE FROM seen_hanime WHERE guild_id = ?").bind(guild_id).execute(db).await?;
     sqlx::query("DELETE FROM seen_pornclips WHERE guild_id = ?").bind(guild_id).execute(db).await?;
     sqlx::query("DELETE FROM seen_indian WHERE guild_id = ?").bind(guild_id).execute(db).await?;
+    sqlx::query("DELETE FROM seen_telegram").execute(db).await?;
     Ok(())
 }
 

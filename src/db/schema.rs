@@ -97,6 +97,10 @@ pub async fn run_migrations(db: &SqlitePool) -> Result<()> {
     let m21 = include_str!("../../migrations/021_indian_channel.sql");
     run_migration_alter(db, m21, "021").await?;
 
+    // 📱 Migration 022: Telegram deduplication table
+    let m22 = include_str!("../../migrations/022_seen_telegram.sql");
+    run_statements(db, m22).await?;
+
     info!("Database migrations complete");
     Ok(())
 }

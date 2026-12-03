@@ -19,6 +19,7 @@ mod okxxx;
 mod porn;
 mod pornclips;
 mod reddit;
+mod telegram;
 mod web;
 mod xnxx;
 
@@ -171,6 +172,15 @@ async fn main() -> Result<()> {
 
     info!("🤖 Starting Discord bot v2…");
     info!("🌐 Public web stream URL base: {}", app_config.public_url);
+    if app_config.telegram_enabled() {
+        info!(
+            "📱 Telegram auto-poster enabled for channel: {} (proxy={})",
+            app_config.telegram_channel_id,
+            if app_config.telegram_media_proxy_url.is_empty() { "off" } else { "cloudflare" }
+        );
+    } else {
+        info!("📱 Telegram auto-poster disabled (set TELEGRAM_BOT_TOKEN & TELEGRAM_CHANNEL_ID to enable)");
+    }
 
     // Ensure the data directory exists for SQLite
     if let Some(path) = app_config.database_url.strip_prefix("sqlite://") {
