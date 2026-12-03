@@ -9,7 +9,7 @@ use tracing::{error, info, warn};
 use crate::data::Data;
 use crate::db::queries;
 use crate::telegram::client::{TelegramClient, TelegramPostItem};
-use super::client::{is_northeast_text, strip_title_emojis, IndianClient, INDIAN_SEARCHES};
+use super::client::{is_northeast_text, normalize_title_key, strip_title_emojis, IndianClient, INDIAN_SEARCHES};
 use super::models::IndianVideo;
 
 /// In-memory LRU / FIFO set of recently posted `channel_id:video_id` / `channel_id:clean_title` keys
@@ -84,10 +84,10 @@ pub async fn run(data: Data, http: Arc<serenity::Http>) {
     let mut tick_idx: usize = ((now_secs / 600) % 100) as usize;
 
     loop {
-        // Always prioritize newest page (1), advancing to 2..=8 only if page 1 items were already seen
+        // Always prioritize newest page (1), advancing to 2..=10 only if page 1 items were already seen
         let mut posted_any = false;
-        for page in 1..=8 {
-            for offset in 0..4 {
+        for page in 1..=10 {
+            for offset in 0..6 {
                 let query = INDIAN_SEARCHES[(tick_idx + offset) % INDIAN_SEARCHES.len()];
                 match tick_with_query(&data, &http, &client, query, page, false).await {
                     Ok(n) if n > 0 => {
@@ -219,6 +219,99 @@ fn build_video_metadata(data: &Data, video: &IndianVideo) -> (&'static str, Stri
     (tag_name, views_str, play_url)
 }
 
+fn normalize_mp4_keys(mp4_url: &str) -> (String, String) {
+    let norm_url = mp4_url
+        .split('?')
+        .next()
+        .unwrap_or(mp4_url)
+        .trim()
+        .to_lowercase();
+    let filename = norm_url
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    (norm_url, filename)
+}
+
+async fn is_telegram_already_seen(
+    db: &sqlx::SqlitePool,
+    item_id: &str,
+    norm_title: &str,
+    clean_title: &str,
+) -> Option<bool> {
+    if let Ok(recent) = RECENT_TELEGRAM_POSTED.read() {
+        if recent.contains(item_id)
+            || (!norm_title.is_empty() && recent.contains(&format!("t:{}", norm_title)))
+            || (!clean_title.is_empty() && recent.contains(clean_title))
+        {
+            return Some(true);
+        }
+    }
+    match queries::is_telegram_seen(db, item_id).await {
+        Ok(true) => return Some(true),
+        Err(e) => {
+            error!("DB error checking seen_telegram: {}", e);
+            return None;
+        }
+        _ => {}
+    }
+    if !norm_title.is_empty() {
+        match queries::is_telegram_seen(db, &format!("title:{}", norm_title)).await {
+            Ok(true) => return Some(true),
+            Err(e) => {
+                error!("DB error checking seen_telegram title: {}", e);
+                return None;
+            }
+            _ => {}
+        }
+    }
+    Some(false)
+}
+
+async fn is_discord_already_seen(
+    db: &sqlx::SqlitePool,
+    guild_id: &str,
+    ch_id: u64,
+    item_id: &str,
+    norm_title: &str,
+    clean_title: &str,
+) -> Option<bool> {
+    let ch_id_key = format!("{}:{}", ch_id, item_id);
+    let ch_title_key = format!("{}:{}", ch_id, clean_title);
+    let ch_norm_key = format!("{}:t:{}", ch_id, norm_title);
+
+    if let Ok(recent) = RECENT_POSTED.read() {
+        if recent.contains(&ch_id_key)
+            || (!clean_title.is_empty() && recent.contains(&ch_title_key))
+            || (!norm_title.is_empty() && recent.contains(&ch_norm_key))
+        {
+            return Some(true);
+        }
+    }
+
+    match queries::is_indian_seen(db, guild_id, item_id).await {
+        Ok(true) => return Some(true),
+        Err(e) => {
+            error!("DB error checking seen_indian: {}", e);
+            return None;
+        }
+        _ => {}
+    }
+    if !norm_title.is_empty() {
+        match queries::is_indian_seen(db, guild_id, &format!("title:{}", norm_title)).await {
+            Ok(true) => return Some(true),
+            Err(e) => {
+                error!("DB error checking seen_indian title: {}", e);
+                return None;
+            }
+            _ => {}
+        }
+    }
+    Some(false)
+}
+
 async fn post_to_telegram(
     data: &Data,
     client: &IndianClient,
@@ -237,26 +330,46 @@ async fn post_to_telegram(
 
         let item_id = video.id.trim().to_lowercase();
         let clean_title = strip_title_emojis(&video.title).to_lowercase();
+        let norm_title = normalize_title_key(&video.title);
 
         if !force {
-            if let Ok(recent) = RECENT_TELEGRAM_POSTED.read() {
-                if recent.contains(&item_id) || recent.contains(&clean_title) {
-                    continue;
-                }
-            }
-            match queries::is_telegram_seen(&data.db, &video.id).await {
-                Ok(true) => continue,
-                Err(e) => {
-                    error!("DB error checking seen_telegram: {}", e);
-                    continue;
-                }
-                _ => {}
+            match is_telegram_already_seen(&data.db, &item_id, &norm_title, &clean_title).await {
+                Some(true) | None => continue,
+                Some(false) => {}
             }
         }
 
         let Some(resolved_mp4) = resolve_verified_mp4(client, video).await else {
             continue;
         };
+
+        let (mp4_norm, mp4_file) = normalize_mp4_keys(&resolved_mp4);
+        if !force {
+            let mut mp4_seen = false;
+            if let Ok(recent) = RECENT_TELEGRAM_POSTED.read() {
+                if (!mp4_norm.is_empty() && recent.contains(&format!("m:{}", mp4_norm)))
+                    || (!mp4_file.is_empty() && recent.contains(&format!("f:{}", mp4_file)))
+                {
+                    mp4_seen = true;
+                }
+            }
+            if !mp4_seen && !mp4_file.is_empty() {
+                if let Ok(true) = queries::is_telegram_seen(&data.db, &format!("mp4:{}", mp4_file)).await {
+                    mp4_seen = true;
+                }
+            }
+            if mp4_seen {
+                // Record ID/title too so we skip before resolving next time
+                if let Ok(mut recent) = RECENT_TELEGRAM_POSTED.write() {
+                    recent.insert(item_id.clone());
+                    if !norm_title.is_empty() {
+                        recent.insert(format!("t:{}", norm_title));
+                    }
+                }
+                let _ = queries::mark_telegram_seen(&data.db, &video.id).await;
+                continue;
+            }
+        }
 
         let (tag_name, views_str, play_url) = build_video_metadata(data, video);
 
@@ -289,14 +402,31 @@ async fn post_to_telegram(
         match tg_client.post_item(&tg_item).await {
             Ok(()) => {
                 if let Ok(mut recent) = RECENT_TELEGRAM_POSTED.write() {
-                    recent.insert(item_id);
-                    recent.insert(clean_title);
-                    if recent.len() > 1000 {
+                    if recent.len() > 10_000 {
                         recent.clear();
+                    }
+                    recent.insert(item_id);
+                    if !clean_title.is_empty() {
+                        recent.insert(clean_title);
+                    }
+                    if !norm_title.is_empty() {
+                        recent.insert(format!("t:{}", norm_title));
+                    }
+                    if !mp4_norm.is_empty() {
+                        recent.insert(format!("m:{}", mp4_norm));
+                    }
+                    if !mp4_file.is_empty() {
+                        recent.insert(format!("f:{}", mp4_file));
                     }
                 }
                 if let Err(e) = queries::mark_telegram_seen(&data.db, &video.id).await {
                     error!("DB error marking seen_telegram: {}", e);
+                }
+                if !norm_title.is_empty() {
+                    let _ = queries::mark_telegram_seen(&data.db, &format!("title:{}", norm_title)).await;
+                }
+                if !mp4_file.is_empty() {
+                    let _ = queries::mark_telegram_seen(&data.db, &format!("mp4:{}", mp4_file)).await;
                 }
                 posted_tg += 1;
             }
@@ -309,8 +439,29 @@ async fn post_to_telegram(
     posted_tg
 }
 
-/// Hydrate `RECENT_POSTED` and `seen_indian` from the last 50 messages in a Discord channel.
-/// Protects against duplicate re-posts when Render restarts and wipes ephemeral SQLite.
+async fn record_hydrated_id(
+    data: &Data,
+    guild_id: &str,
+    ch_id: u64,
+    vid_id: &str,
+) {
+    let lower = vid_id.trim().to_lowercase();
+    if lower.is_empty() {
+        return;
+    }
+    if let Ok(mut recent) = RECENT_POSTED.write() {
+        recent.insert(format!("{}:{}", ch_id, lower));
+    }
+    if let Ok(mut tg_recent) = RECENT_TELEGRAM_POSTED.write() {
+        tg_recent.insert(lower.clone());
+    }
+    let _ = queries::mark_indian_seen(&data.db, guild_id, vid_id).await;
+    let _ = queries::mark_telegram_seen(&data.db, vid_id).await;
+}
+
+/// Hydrate Discord (`RECENT_POSTED`, `seen_indian`) and Telegram (`RECENT_TELEGRAM_POSTED`, `seen_telegram`)
+/// from up to 500 recent messages in a Discord Indian channel.
+/// Protects both Discord and Telegram against duplicate re-posts when Render restarts and wipes ephemeral SQLite.
 async fn hydrate_channel_seen_history(
     data: &Data,
     http: &Arc<serenity::Http>,
@@ -324,18 +475,61 @@ async fn hydrate_channel_seen_history(
         }
     }
 
-    if let Ok(messages) = channel.messages(http, serenity::GetMessages::new().limit(50)).await {
-        let mut hydrated_count = 0usize;
+    let mut hydrated_count = 0usize;
+    let mut before_id: Option<serenity::MessageId> = None;
+
+    for _batch in 0..5 {
+        let mut req = serenity::GetMessages::new().limit(100);
+        if let Some(id) = before_id {
+            req = req.before(id);
+        }
+        let Ok(messages) = channel.messages(http, req).await else {
+            break;
+        };
+        if messages.is_empty() {
+            break;
+        }
+        before_id = messages.last().map(|m| m.id);
+        let fetched_len = messages.len();
+
         for msg in messages {
             if !msg.author.bot {
                 continue;
             }
+            for att in &msg.attachments {
+                let lower_name = att.filename.to_lowercase();
+                if lower_name.ends_with(".mp4") {
+                    let stem = lower_name.trim_end_matches(".mp4").trim();
+                    if !stem.is_empty() {
+                        record_hydrated_id(data, guild_id, ch_id, stem).await;
+                    }
+                }
+            }
             for embed in msg.embeds {
                 if let Some(title) = embed.title {
                     let clean = strip_title_emojis(&title).to_lowercase();
-                    if !clean.is_empty() {
+                    let norm = normalize_title_key(&title);
+                    if !clean.is_empty() || !norm.is_empty() {
                         if let Ok(mut recent) = RECENT_POSTED.write() {
-                            recent.insert(format!("{}:{}", ch_id, clean));
+                            if !clean.is_empty() {
+                                recent.insert(format!("{}:{}", ch_id, clean));
+                            }
+                            if !norm.is_empty() {
+                                recent.insert(format!("{}:t:{}", ch_id, norm));
+                            }
+                        }
+                        if let Ok(mut tg_recent) = RECENT_TELEGRAM_POSTED.write() {
+                            if !clean.is_empty() {
+                                tg_recent.insert(clean);
+                            }
+                            if !norm.is_empty() {
+                                tg_recent.insert(format!("t:{}", norm));
+                            }
+                        }
+                        if !norm.is_empty() {
+                            let tkey = format!("title:{}", norm);
+                            let _ = queries::mark_indian_seen(&data.db, guild_id, &tkey).await;
+                            let _ = queries::mark_telegram_seen(&data.db, &tkey).await;
                         }
                         hydrated_count += 1;
                     }
@@ -347,24 +541,43 @@ async fn hydrate_channel_seen_history(
                         .and_then(|s| s.split('&').next())
                     {
                         if let Ok(orig_url) = crate::web::decode_hex(hex_part) {
-                            if let Some(slug) = crate::web::extract_fsiblog_id(&orig_url) {
-                                let fsi_id = format!("fsi_{}", slug);
-                                if let Ok(mut recent) = RECENT_POSTED.write() {
-                                    recent.insert(format!("{}:{}", ch_id, fsi_id.to_lowercase()));
-                                }
-                                let _ = queries::mark_indian_seen(&data.db, guild_id, &fsi_id).await;
+                            let fsi_slug = if orig_url.contains("fsiblog") {
+                                orig_url
+                                    .trim_end_matches('/')
+                                    .rsplit('/')
+                                    .next()
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| s.to_string())
+                            } else {
+                                crate::web::extract_fsiblog_id(&orig_url)
+                            };
+                            if let Some(slug) = fsi_slug {
+                                let fsi_id = if slug.starts_with("fsi_") {
+                                    slug
+                                } else {
+                                    format!("fsi_{}", slug)
+                                };
+                                record_hydrated_id(data, guild_id, ch_id, &fsi_id).await;
+                            } else if let Some(dp_id) = crate::web::extract_desiporn_id(&orig_url) {
+                                let full = format!("dp_{}", dp_id);
+                                record_hydrated_id(data, guild_id, ch_id, &full).await;
                             }
                         }
                     }
                 }
             }
         }
-        if hydrated_count > 0 {
-            info!(
-                "🇮🇳 Hydrated {} recent Indian video entries from Discord history for channel {}",
-                hydrated_count, ch_id
-            );
+
+        if fetched_len < 100 {
+            break;
         }
+    }
+
+    if hydrated_count > 0 {
+        info!(
+            "🇮🇳 Hydrated {} recent Indian video entries (Discord + Telegram) from channel {}",
+            hydrated_count, ch_id
+        );
     }
 
     if let Ok(mut done) = HYDRATED_CHANNELS.write() {
@@ -379,9 +592,6 @@ async fn post_videos(
     videos: &[IndianVideo],
     force: bool,
 ) -> Result<usize> {
-    // Post once per video to Telegram (independent of Discord guild count)
-    let tg_total = post_to_telegram(data, client, videos, force).await;
-
     let configs = queries::get_all_guild_configs(&data.db).await?;
 
     // Deduplicate target channels so a channel is NEVER posted to twice in the same tick across guilds
@@ -396,6 +606,26 @@ async fn post_videos(
             }
         })
         .collect();
+
+    // Hydrate BOTH Discord and Telegram seen history from Discord BEFORE posting anywhere!
+    if !force {
+        for cfg in &relevant {
+            if let Some(ch_str) = &cfg.indian_channel_id {
+                if let Ok(ch_u64) = ch_str.parse::<u64>() {
+                    hydrate_channel_seen_history(
+                        data,
+                        http,
+                        serenity::ChannelId::new(ch_u64),
+                        &cfg.guild_id,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    // Post once per video to Telegram (independent of Discord guild count)
+    let tg_total = post_to_telegram(data, client, videos, force).await;
 
     if relevant.is_empty() {
         return Ok(tg_total);
@@ -414,10 +644,6 @@ async fn post_videos(
         };
         let channel = serenity::ChannelId::new(channel_id_u64);
 
-        if !force {
-            hydrate_channel_seen_history(data, http, channel, &cfg.guild_id).await;
-        }
-
         let mut posted_this_tick = 0usize;
 
         // Keep newest-first order (sorted by date_key descending in fetch_indian_videos)
@@ -429,25 +655,24 @@ async fn post_videos(
 
             let item_id = video.id.trim().to_lowercase();
             let clean_title = strip_title_emojis(&video.title).to_lowercase();
+            let norm_title = normalize_title_key(&video.title);
             let ch_id_key = format!("{}:{}", channel_id_u64, item_id);
             let ch_title_key = format!("{}:{}", channel_id_u64, clean_title);
+            let ch_norm_key = format!("{}:t:{}", channel_id_u64, norm_title);
 
             if !force {
-                // 1. Fast In-Memory Deduplication: check if already posted recently in this channel
-                if let Ok(recent) = RECENT_POSTED.read() {
-                    if recent.contains(&ch_id_key) || recent.contains(&ch_title_key) {
-                        continue;
-                    }
-                }
-
-                // 2. Database Deduplication: check seen_indian table
-                match queries::is_indian_seen(&data.db, &cfg.guild_id, &video.id).await {
-                    Ok(true) => continue,
-                    Err(e) => {
-                        error!("DB error checking seen_indian: {}", e);
-                        continue;
-                    }
-                    _ => {}
+                match is_discord_already_seen(
+                    &data.db,
+                    &cfg.guild_id,
+                    channel_id_u64,
+                    &item_id,
+                    &norm_title,
+                    &clean_title,
+                )
+                .await
+                {
+                    Some(true) | None => continue,
+                    Some(false) => {}
                 }
             }
 
@@ -455,6 +680,38 @@ async fn post_videos(
             let Some(resolved_mp4) = resolve_verified_mp4(client, video).await else {
                 continue;
             };
+
+            let (mp4_norm, mp4_file) = normalize_mp4_keys(&resolved_mp4);
+            let ch_mp4_key = format!("{}:m:{}", channel_id_u64, mp4_norm);
+            let ch_mp4file_key = format!("{}:f:{}", channel_id_u64, mp4_file);
+
+            if !force {
+                let mut mp4_seen = false;
+                if let Ok(recent) = RECENT_POSTED.read() {
+                    if (!mp4_norm.is_empty() && recent.contains(&ch_mp4_key))
+                        || (!mp4_file.is_empty() && recent.contains(&ch_mp4file_key))
+                    {
+                        mp4_seen = true;
+                    }
+                }
+                if !mp4_seen && !mp4_file.is_empty() {
+                    if let Ok(true) =
+                        queries::is_indian_seen(&data.db, &cfg.guild_id, &format!("mp4:{}", mp4_file)).await
+                    {
+                        mp4_seen = true;
+                    }
+                }
+                if mp4_seen {
+                    if let Ok(mut recent) = RECENT_POSTED.write() {
+                        recent.insert(ch_id_key.clone());
+                        if !norm_title.is_empty() {
+                            recent.insert(ch_norm_key.clone());
+                        }
+                    }
+                    let _ = queries::mark_indian_seen(&data.db, &cfg.guild_id, &video.id).await;
+                    continue;
+                }
+            }
 
             let (tag_name, views_str, play_url) = build_video_metadata(data, video);
 
@@ -526,15 +783,42 @@ async fn post_videos(
                     info!("🇮🇳 Posted Indian MMS video {} to guild {}", video.id, cfg.guild_id);
                     // Record in in-memory set immediately to prevent duplicate sends across ticks and threads
                     if let Ok(mut recent) = RECENT_POSTED.write() {
-                        if recent.len() > 2000 {
+                        if recent.len() > 10_000 {
                             recent.clear();
                         }
                         recent.insert(ch_id_key);
-                        recent.insert(ch_title_key);
+                        if !clean_title.is_empty() {
+                            recent.insert(ch_title_key);
+                        }
+                        if !norm_title.is_empty() {
+                            recent.insert(ch_norm_key);
+                        }
+                        if !mp4_norm.is_empty() {
+                            recent.insert(ch_mp4_key);
+                        }
+                        if !mp4_file.is_empty() {
+                            recent.insert(ch_mp4file_key);
+                        }
                     }
-                    // Mark as seen in SQLite database
+                    // Mark as seen in SQLite database (ID, canonical title, and MP4 filename)
                     if let Err(e) = queries::mark_indian_seen(&data.db, &cfg.guild_id, &video.id).await {
                         error!("DB error marking indian seen: {}", e);
+                    }
+                    if !norm_title.is_empty() {
+                        let _ = queries::mark_indian_seen(
+                            &data.db,
+                            &cfg.guild_id,
+                            &format!("title:{}", norm_title),
+                        )
+                        .await;
+                    }
+                    if !mp4_file.is_empty() {
+                        let _ = queries::mark_indian_seen(
+                            &data.db,
+                            &cfg.guild_id,
+                            &format!("mp4:{}", mp4_file),
+                        )
+                        .await;
                     }
                     total += 1;
                     posted_this_tick += 1;

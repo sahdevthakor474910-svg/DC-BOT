@@ -2,10 +2,13 @@ use anyhow::Result;
 
 use super::models::IndianVideo;
 
-/// Dedicated Indian MMS search categories and terms rotated across ticks (Hardcore, Doggy-style, Latest, North-East, Gen-Z, & College sex prioritized).
+/// Dedicated Indian MMS search categories and terms rotated across ticks (18+ Teen, Hardcore, Doggy-style, Video Call, North-East, Gen-Z, & College sex prioritized).
 pub const INDIAN_SEARCHES: &[&str] = &[
+    "teen",
+    "19yo",
     "hardcore",
     "doggy-style",
+    "video call",
     "latest",
     "north east",
     "baddie",
@@ -26,7 +29,6 @@ pub const INDIAN_SEARCHES: &[&str] = &[
     "delhi",
     "mumbai",
     "chandigarh",
-    "kolkata",
     "nri",
     "instagram",
     "college mms",
@@ -96,10 +98,16 @@ impl IndianClient {
             || clean_q.eq_ignore_ascii_case("doggy-style")
             || clean_q.eq_ignore_ascii_case("blowjob")
             || clean_q.eq_ignore_ascii_case("couple")
+            || clean_q.eq_ignore_ascii_case("teen")
         {
             let cat_page = (page_num - 1) % 8 + 1;
             if let Ok(cat_vids) = self.fetch_fsiblog_category(clean_q, cat_page).await {
                 all.extend(cat_vids);
+            }
+            if clean_q.eq_ignore_ascii_case("teen") {
+                if let Ok(next_cat) = self.fetch_fsiblog_category("teen", cat_page + 1).await {
+                    all.extend(next_cat);
+                }
             }
         } else if clean_q.eq_ignore_ascii_case("college") || clean_q.eq_ignore_ascii_case("college mms") {
             let college_page = (page_num - 1) % 5 + 1;
@@ -115,39 +123,43 @@ impl IndianClient {
             }
         }
 
-        // Filter query-specific results first so we know if we need to supplement
-        let filter_and_dedup = |items: Vec<IndianVideo>| -> Vec<IndianVideo> {
-            let mut seen_ids = std::collections::HashSet::new();
-            let mut seen_titles = std::collections::HashSet::new();
+        // Filter query-specific results first so every rotated query keeps its own top matches upfront
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut seen_titles = std::collections::HashSet::new();
+        let mut filter_unique_sorted = |items: Vec<IndianVideo>| -> Vec<IndianVideo> {
             let mut out: Vec<IndianVideo> = items
                 .into_iter()
                 .filter(|v| {
-                    let clean_title = strip_title_emojis(&v.title).to_lowercase();
+                    let norm_title = normalize_title_key(&v.title);
                     (v.date_key == 0 || v.date_key >= 20250101)
                         && is_authentic_real_indian_mms(&v.title, &v.url)
-                        && seen_ids.insert(v.id.clone())
-                        && seen_titles.insert(clean_title)
+                        && seen_ids.insert(v.id.to_lowercase())
+                        && (norm_title.is_empty() || seen_titles.insert(norm_title))
                 })
                 .collect();
             out.sort_by(|a, b| b.date_key.cmp(&a.date_key));
             out
         };
 
-        let mut filtered = filter_and_dedup(all);
+        let mut filtered = filter_unique_sorted(all);
 
-        // 2. Supplement with latest /category/hardcore/, /category/doggy-style/, or /porn-videos/ if query had < 4 matches
+        // 2. Append supplemental matches AFTER query-specific results only if query had < 4 matches
         if filtered.len() < 4 {
             let cat_page = (page_num - 1) % 8 + 1;
+            let mut supplemental: Vec<IndianVideo> = Vec::new();
+            if let Ok(teen_vids) = self.fetch_fsiblog_category("teen", cat_page).await {
+                supplemental.extend(teen_vids);
+            }
             if let Ok(hc_vids) = self.fetch_fsiblog_category("hardcore", cat_page).await {
-                filtered.extend(hc_vids);
+                supplemental.extend(hc_vids);
             }
             if let Ok(doggy_vids) = self.fetch_fsiblog_category("doggy-style", cat_page).await {
-                filtered.extend(doggy_vids);
+                supplemental.extend(doggy_vids);
             }
             if let Ok(latest_vids) = self.fetch_fsiblog_latest(cat_page).await {
-                filtered.extend(latest_vids);
+                supplemental.extend(latest_vids);
             }
-            filtered = filter_and_dedup(filtered);
+            filtered.extend(filter_unique_sorted(supplemental));
         }
 
         Ok(filtered)
@@ -520,6 +532,16 @@ pub fn strip_title_emojis(title: &str) -> String {
         .to_string()
 }
 
+/// Canonical lowercase alphanumeric key for fuzzy-free title deduplication across emojis/punctuation.
+pub fn normalize_title_key(title: &str) -> String {
+    strip_title_emojis(title)
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Decode common HTML entities found in scraped titles.
 fn decode_html_entities(s: &str) -> String {
     s.replace("&#8217;", "'")
@@ -570,10 +592,13 @@ pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
     // Neutralize "unmarried" before checking for "married"
     let combined = raw_combined.replace("unmarried", "single");
 
-    // 0. Strict safety guard: zero underage / school content
+    // 0. Strict safety guard: zero underage / school content (18+ legal adults only)
     const SAFETY_BLACKLIST: &[&str] = &[
-        "school", "minor", "underage", "child", "kid ", "loli",
-        "16yo", "17yo", "16 yo", "17 yo",
+        "school", "minor", "underage", "child", "kid ", "kids", "loli", "shota",
+        "12yo", "13yo", "14yo", "15yo", "16yo", "17yo",
+        "12 yo", "13 yo", "14 yo", "15 yo", "16 yo", "17 yo",
+        "highschool", "high school", "jailbait", "preteen", "pre-teen",
+        "toddler", "infant", "incest",
     ];
     if SAFETY_BLACKLIST.iter().any(|&w| combined.contains(w)) {
         return false;
@@ -634,14 +659,16 @@ pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
         return false;
     }
 
-    // 2d. Video call / webcam / live-stream app blacklist:
-    const VIDEO_CALL_BLACKLIST: &[&str] = &[
-        "video call", "videocall", "video-call", "on call", "whatsapp",
-        "chamet", "livecam", "live cam", "cam show", "camshow", "webcam",
-        "stripchat", "bigo", "tango live",
+    // 2d. Bengali / Bangla / Bangladesh regional blacklist:
+    const BENGALI_BLACKLIST: &[&str] = &[
+        "bengali", "bangla", "bengal", "kolkata", "calcutta",
+        "dhaka", "bangladeshi", "bangladesh", "siliguri", "howrah", "durgapur",
     ];
+    let has_bong_word = combined
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "bong");
 
-    if VIDEO_CALL_BLACKLIST.iter().any(|&w| combined.contains(w)) {
+    if has_bong_word || BENGALI_BLACKLIST.iter().any(|&w| combined.contains(w)) {
         return false;
     }
 
@@ -729,17 +756,18 @@ pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
         return false;
     }
 
-    // 8. Positive Modern Indian / North-East / Gen-Z identifier (MUST match at least one):
+    // 8. Positive Modern Indian / North-East / 18+ Teen / Gen-Z identifier (MUST match at least one):
     const INDIAN_IDENTIFIERS: &[&str] = &[
         "indian", "desi", "mms", "kavya",
-        "poonam", "priya", "neha", "puja", "pooja", "anjali", "bengali",
+        "poonam", "priya", "neha", "puja", "pooja", "anjali",
         "marathi", "punjabi", "gujarati", "pakistani", "hindi",
-        "delhi", "mumbai", "kolkata", "pune", "chandigarh",
+        "delhi", "mumbai", "pune", "chandigarh",
         "jaipur", "chudai", "scandal", "leaked",
         "college", "girlfriend", "baddie", "viral video", "viral mms",
         "sharma", "verma", "singh", "patel", "gupta", "kumar", "kaur",
         "instagram", "snapchat", "disappearing",
         "reels", "influencer", "nri",
+        "18yo", "19yo", "20yo", "21yo", "/teen/",
         "northeast", "north east", "north-east", "tripura", "assamese",
         "assam", "manipuri", "manipur", "mizoram", "mizo", "nagaland",
         "naga ", "meghalaya", "shillong", "guwahati", "sikkim", "darjeeling",
@@ -750,15 +778,20 @@ pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
         return false;
     }
 
-    // 9. Partner action requirement: MUST contain explicit couple / intercourse / oral action (no solo/show-only clips)
+    // 9. Partner action or live video call requirement: MUST be couple/intercourse/oral action OR live video call (solo rubbing/fingering still rejected above)
     const PARTNER_ACTION_IDENTIFIERS: &[&str] = &[
         "fuck", "fucking", "fucked", "sex", "blowjob", "sucking", "riding",
         "rides", "doggy", "missionary", "cowgirl", "hardcore", "creampie",
         "facial", "cumshot", "deepthroat", "threesome", "chudai", "choda",
         "backshot", "rimjob",
     ];
+    const VIDEO_CALL_IDENTIFIERS: &[&str] = &[
+        "video call", "videocall", "video-call", "on call", "live call",
+        "chamet", "whatsapp",
+    ];
 
     PARTNER_ACTION_IDENTIFIERS.iter().any(|&word| combined.contains(word))
+        || VIDEO_CALL_IDENTIFIERS.iter().any(|&word| combined.contains(word))
 }
 
 #[cfg(test)]
@@ -819,11 +852,25 @@ mod tests {
         assert!(!is_authentic_real_indian_mms("Dark skin Indian girl fucking mms", ""));
         assert!(is_authentic_real_indian_mms("Emotional Indian college girlfriend sex video", ""));
 
-        // Video call / webcam app clips should be rejected
-        assert!(!is_authentic_real_indian_mms("Assamese girl video call sex", ""));
-        assert!(!is_authentic_real_indian_mms("20yo slim Punjabi girlfriend blowjob on video call", ""));
+        // Video call clips should be KEPT unless solo rubbing/fingering, Bengali, or South Indian
+        assert!(is_authentic_real_indian_mms("Assamese girl video call sex", ""));
+        assert!(is_authentic_real_indian_mms("20yo slim Punjabi girlfriend blowjob on video call", ""));
+        assert!(is_authentic_real_indian_mms("Cute Indian teen nudes on video call with lover", ""));
+        assert!(is_authentic_real_indian_mms("19yo virgin pussy girl is naked on live video call", "https://www.fsiblogmms.com/teen/19yo-virgin-pussy-girl-is-naked-on/"));
+        assert!(!is_authentic_real_indian_mms("19yo Indian teen nude fingering on video call", ""));
+
+        // Bengali / Bangla / Bangladesh / Kolkata clips should be rejected
         assert!(!is_authentic_real_indian_mms("Chamet Bengali girl sex on video call", ""));
-        assert!(!is_authentic_real_indian_mms("Beautiful GF on call fucking", ""));
+        assert!(!is_authentic_real_indian_mms("19yo slim Bengali girl fucking viral MMS", ""));
+        assert!(!is_authentic_real_indian_mms("19yo Bangladeshi sex teen girl riding dick", ""));
+        assert!(!is_authentic_real_indian_mms("Kolkata college girl doggy sex MMS", ""));
+        assert!(!is_authentic_real_indian_mms("Hot girl hard sex", "https://www.fsiblogmms.com/bangla-sex-video/hot-girl/"));
+
+        // 18+ / 19yo teen clips should be accepted while <18 / school remains strictly rejected
+        assert!(is_authentic_real_indian_mms("19yo Indian teen nude fucking with moans", ""));
+        assert!(is_authentic_real_indian_mms("Small boobs 19yo teen college sex viral girlfriend", ""));
+        assert!(!is_authentic_real_indian_mms("17yo Indian teen sex video", ""));
+        assert!(!is_authentic_real_indian_mms("Indian school girl sex video", ""));
 
         // Low-quality & solo rubbing/fingering/tease clips should be rejected
         assert!(!is_authentic_real_indian_mms("Low quality 240p Indian girl sex video", ""));
@@ -849,6 +896,25 @@ mod tests {
         assert_eq!(parse_dd_mm_yyyy("03-12-2026"), 20261203);
         assert_eq!(parse_dd_mm_yyyy("28-11-2026"), 20261128);
         assert_eq!(parse_dd_mm_yyyy("invalid"), 0);
+    }
+
+    #[test]
+    fn test_normalize_title_key() {
+        assert_eq!(
+            normalize_title_key("💑 Indian horny girlfriend fucking!"),
+            normalize_title_key("🔥 Indian Horny Girlfriend Fucking...")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fetch_teen_category() {
+        let client = IndianClient::new().expect("Failed to initialize IndianClient");
+        if let Ok(videos) = client.fetch_indian_videos("teen", 10, 1).await {
+            println!("fetch_indian_videos('teen', page 1) -> {} videos", videos.len());
+            for (i, v) in videos.iter().take(5).enumerate() {
+                println!("  [{}] date={} title={} url={}", i, v.date_str, v.title, v.url);
+            }
+        }
     }
 
     #[tokio::test]
