@@ -2,16 +2,20 @@ use anyhow::Result;
 
 use super::models::IndianVideo;
 
-/// Dedicated Indian MMS search categories and terms rotated across ticks (Latest, North-East, Gen-Z, & College MMS prioritized).
+/// Dedicated Indian MMS search categories and terms rotated across ticks (Hardcore, Doggy-style, Latest, North-East, Gen-Z, & College sex prioritized).
 pub const INDIAN_SEARCHES: &[&str] = &[
+    "hardcore",
+    "doggy-style",
     "latest",
     "north east",
-    "tripura",
     "baddie",
+    "tripura",
     "assamese",
     "college",
     "manipuri",
     "nepali",
+    "blowjob",
+    "couple",
     "snapchat",
     "disappearing",
     "college girl",
@@ -88,6 +92,15 @@ impl IndianClient {
             if let Ok(latest_vids) = self.fetch_fsiblog_latest(latest_page).await {
                 all.extend(latest_vids);
             }
+        } else if clean_q.eq_ignore_ascii_case("hardcore")
+            || clean_q.eq_ignore_ascii_case("doggy-style")
+            || clean_q.eq_ignore_ascii_case("blowjob")
+            || clean_q.eq_ignore_ascii_case("couple")
+        {
+            let cat_page = (page_num - 1) % 8 + 1;
+            if let Ok(cat_vids) = self.fetch_fsiblog_category(clean_q, cat_page).await {
+                all.extend(cat_vids);
+            }
         } else if clean_q.eq_ignore_ascii_case("college") || clean_q.eq_ignore_ascii_case("college mms") {
             let college_page = (page_num - 1) % 5 + 1;
             if let Ok(cat_college) = self.fetch_fsiblog_category_college(college_page).await {
@@ -122,15 +135,17 @@ impl IndianClient {
 
         let mut filtered = filter_and_dedup(all);
 
-        // 2. Supplement with latest /porn-videos/ or /category/college/ only if query returned < 4 fresh matches
+        // 2. Supplement with latest /category/hardcore/, /category/doggy-style/, or /porn-videos/ if query had < 4 matches
         if filtered.len() < 4 {
-            let latest_page = (page_num - 1) % 8 + 1;
-            if let Ok(latest_vids) = self.fetch_fsiblog_latest(latest_page).await {
-                filtered.extend(latest_vids);
+            let cat_page = (page_num - 1) % 8 + 1;
+            if let Ok(hc_vids) = self.fetch_fsiblog_category("hardcore", cat_page).await {
+                filtered.extend(hc_vids);
             }
-            let college_page = (page_num - 1) % 5 + 1;
-            if let Ok(cat_college) = self.fetch_fsiblog_category_college(college_page).await {
-                filtered.extend(cat_college);
+            if let Ok(doggy_vids) = self.fetch_fsiblog_category("doggy-style", cat_page).await {
+                filtered.extend(doggy_vids);
+            }
+            if let Ok(latest_vids) = self.fetch_fsiblog_latest(cat_page).await {
+                filtered.extend(latest_vids);
             }
             filtered = filter_and_dedup(filtered);
         }
@@ -359,15 +374,49 @@ impl IndianClient {
         self.fetch_fsiblog_url(&url).await
     }
 
-    /// Scrape fresh College videos from FsiBlog `/category/college/`
-    pub async fn fetch_fsiblog_category_college(&self, page: u32) -> Result<Vec<IndianVideo>> {
+    /// Scrape fresh videos from any FsiBlog category slug (e.g. `hardcore`, `doggy-style`, `college`)
+    pub async fn fetch_fsiblog_category(&self, category: &str, page: u32) -> Result<Vec<IndianVideo>> {
         let page_num = std::cmp::max(1, page);
+        let slug = category.trim().trim_matches('/');
         let url = if page_num == 1 {
-            "https://www.fsiblogmms.com/category/college/".to_string()
+            format!("https://www.fsiblogmms.com/category/{}/", slug)
         } else {
-            format!("https://www.fsiblogmms.com/category/college/page/{}/", page_num)
+            format!("https://www.fsiblogmms.com/category/{}/page/{}/", slug, page_num)
         };
         self.fetch_fsiblog_url(&url).await
+    }
+
+    /// Scrape fresh College videos from FsiBlog `/category/college/`
+    pub async fn fetch_fsiblog_category_college(&self, page: u32) -> Result<Vec<IndianVideo>> {
+        self.fetch_fsiblog_category("college", page).await
+    }
+
+    /// Check MP4 quality via URL inspection and fast HTTP HEAD `Content-Length` check (>= 2 MB).
+    /// Rejects tiny, heavily compressed low-quality clips (< 2 MB or 144p/240p/360p paths).
+    pub async fn check_mp4_quality(&self, mp4_url: &str) -> Result<bool> {
+        let lower = mp4_url.to_lowercase();
+        if lower.contains("144p") || lower.contains("240p") || lower.contains("360p") {
+            return Ok(false);
+        }
+        let mut req = self.http.head(mp4_url);
+        if lower.contains("fsiblog") {
+            let domain = if lower.contains("fsiblogxx") { "fsiblogxx.com" } else { "fsiblogmms.com" };
+            req = req
+                .header("Referer", format!("https://www.{}/", domain))
+                .header("Origin", format!("https://www.{}", domain));
+        }
+        if let Ok(resp) = req.send().await {
+            if !resp.status().is_success() {
+                return Ok(false);
+            }
+            if let Some(len) = resp.content_length() {
+                // Reject tiny/low-bitrate clips under 2 MB
+                if len < 2 * 1024 * 1024 {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Scrape fresh MMS from FsiBlog `/category/mms/`
@@ -596,6 +645,28 @@ pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
         return false;
     }
 
+    // 2e. Low-quality video tag blacklist:
+    const LOW_QUALITY_BLACKLIST: &[&str] = &[
+        "low quality", "low-quality", "240p", "144p", "360p", "blurry",
+        "blurred", "pixelated", "potato", "low res", "low-res",
+    ];
+
+    if LOW_QUALITY_BLACKLIST.iter().any(|&w| combined.contains(w)) {
+        return false;
+    }
+
+    // 2f. Solo / self-touching / striptease / bath-only blacklist (no solo rubbing or tease clips):
+    const SOLO_TEASE_BLACKLIST: &[&str] = &[
+        "fingering", "rubbing", "masturbating", "masturbation", "selfie",
+        "dildo", "dildoing", "solo", "striptease", "stripping", "bathing",
+        "bath video", "shower", "nude dance", "on her own", "by herself",
+        "pressing", "squeezing", "undressing", "topless", "braless",
+    ];
+
+    if SOLO_TEASE_BLACKLIST.iter().any(|&w| combined.contains(w)) {
+        return false;
+    }
+
     // 3. Fake / Clickbait / Compilation / Celebrity Bait blacklist:
     const CLICKBAIT_BLACKLIST: &[&str] = &[
         "merged", "compilation", "payal gaming", "anjali arora", "kacha badam",
@@ -668,14 +739,26 @@ pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
         "college", "girlfriend", "baddie", "viral video", "viral mms",
         "sharma", "verma", "singh", "patel", "gupta", "kumar", "kaur",
         "instagram", "snapchat", "disappearing",
-        "reels", "influencer", "selfie", "nri",
+        "reels", "influencer", "nri",
         "northeast", "north east", "north-east", "tripura", "assamese",
         "assam", "manipuri", "manipur", "mizoram", "mizo", "nagaland",
         "naga ", "meghalaya", "shillong", "guwahati", "sikkim", "darjeeling",
         "arunachal", "nepali",
     ];
 
-    INDIAN_IDENTIFIERS.iter().any(|&word| combined.contains(word))
+    if !INDIAN_IDENTIFIERS.iter().any(|&word| combined.contains(word)) {
+        return false;
+    }
+
+    // 9. Partner action requirement: MUST contain explicit couple / intercourse / oral action (no solo/show-only clips)
+    const PARTNER_ACTION_IDENTIFIERS: &[&str] = &[
+        "fuck", "fucking", "fucked", "sex", "blowjob", "sucking", "riding",
+        "rides", "doggy", "missionary", "cowgirl", "hardcore", "creampie",
+        "facial", "cumshot", "deepthroat", "threesome", "chudai", "choda",
+        "backshot", "rimjob",
+    ];
+
+    PARTNER_ACTION_IDENTIFIERS.iter().any(|&word| combined.contains(word))
 }
 
 #[cfg(test)]
@@ -730,25 +813,35 @@ mod tests {
         assert!(!is_authentic_real_indian_mms("Hot Indian girl", "https://www.fsiblogmms.com/south-indian/hot-girl/"));
 
         // Plus-size / dark-skin / unattractive-tag filters should reject without false-positives on "emotional"
-        assert!(!is_authentic_real_indian_mms("Chubby Indian girlfriend video", ""));
-        assert!(!is_authentic_real_indian_mms("BBW desi girl viral video", ""));
-        assert!(!is_authentic_real_indian_mms("Moti Indian girl selfie video", ""));
-        assert!(!is_authentic_real_indian_mms("Dark skin Indian girl mms", ""));
-        assert!(is_authentic_real_indian_mms("Emotional Indian college girlfriend video", ""));
+        assert!(!is_authentic_real_indian_mms("Chubby Indian girlfriend sex video", ""));
+        assert!(!is_authentic_real_indian_mms("BBW desi girl fucking video", ""));
+        assert!(!is_authentic_real_indian_mms("Moti Indian girl sex video", ""));
+        assert!(!is_authentic_real_indian_mms("Dark skin Indian girl fucking mms", ""));
+        assert!(is_authentic_real_indian_mms("Emotional Indian college girlfriend sex video", ""));
 
         // Video call / webcam app clips should be rejected
-        assert!(!is_authentic_real_indian_mms("Assamese girl video call showing juicy boobs and pussy", ""));
-        assert!(!is_authentic_real_indian_mms("20yo slim Punjabi girlfriend showing boobs on video call", ""));
-        assert!(!is_authentic_real_indian_mms("Chamet Bengali girl boobs showing for money on video call", ""));
-        assert!(!is_authentic_real_indian_mms("Beautiful GF on call shows round boobs", ""));
+        assert!(!is_authentic_real_indian_mms("Assamese girl video call sex", ""));
+        assert!(!is_authentic_real_indian_mms("20yo slim Punjabi girlfriend blowjob on video call", ""));
+        assert!(!is_authentic_real_indian_mms("Chamet Bengali girl sex on video call", ""));
+        assert!(!is_authentic_real_indian_mms("Beautiful GF on call fucking", ""));
 
-        // Genuine Gen-Z / North-East / College Indian MMS should be accepted
-        assert!(is_authentic_real_indian_mms("Big boobs Tripura girl taking her topless viral selfie", ""));
-        assert!(is_authentic_real_indian_mms("Virgin Northeast college girl stripping nude show", ""));
-        assert!(is_authentic_real_indian_mms("Slim Assamese girlfriend sharing 3 nude videos", ""));
+        // Low-quality & solo rubbing/fingering/tease clips should be rejected
+        assert!(!is_authentic_real_indian_mms("Low quality 240p Indian girl sex video", ""));
+        assert!(!is_authentic_real_indian_mms("Painful pussy fingering of horny girlfriend by her boyfriend", ""));
+        assert!(!is_authentic_real_indian_mms("Northeast girl huge boobs show and pussy rubbing", ""));
+        assert!(!is_authentic_real_indian_mms("Big boobs Tripura girl taking her topless viral selfie", ""));
+        assert!(!is_authentic_real_indian_mms("Virgin Northeast college girl stripping nude show", ""));
+        assert!(!is_authentic_real_indian_mms("Viral nude bath video of horny Indian college girlfriend", ""));
+        assert!(!is_authentic_real_indian_mms("Posh Indian girl fingering pussy in nude viral MMS", ""));
+
+        // Genuine Gen-Z / North-East / College couple sex MMS should be accepted
+        assert!(is_authentic_real_indian_mms("Young Indian baddie in doggy sex position video update", ""));
+        assert!(is_authentic_real_indian_mms("Small boobs Nepali girlfriend hardcore hairy pussy sex", ""));
+        assert!(is_authentic_real_indian_mms("Girlfriend hard fucking in missionary style with lover", ""));
         assert!(is_authentic_real_indian_mms("Indian baddie dick sucking POV viral MMS shared online", ""));
         assert!(is_authentic_real_indian_mms("Girlfriend sex video shared in disappearing mode to friend", ""));
-        assert!(is_authentic_real_indian_mms("Hairy pussy unmarried girl nude video making for lover", "https://www.fsiblogmms.com/mms/hairy-pussy-unmarried-girl-nude-video/"));
+        assert!(is_authentic_real_indian_mms("21yo girl threesome sex with lovers at home during studies", "https://www.fsiblogmms.com/college-sex/21yo-girl-threesome-sex-with-lovers-at/"));
+        assert!(is_authentic_real_indian_mms("Cute Tripura girl rides dick of boyfriend viral MMS", ""));
     }
 
     #[test]

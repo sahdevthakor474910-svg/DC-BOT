@@ -145,16 +145,26 @@ async fn tick_with_query(
 }
 
 async fn resolve_verified_mp4(client: &IndianClient, video: &IndianVideo) -> Option<String> {
-    if let Some(mp4) = &video.direct_mp4 {
+    let mp4_url = if let Some(mp4) = &video.direct_mp4 {
         if mp4.starts_with("http") {
-            return Some(mp4.clone());
+            mp4.clone()
+        } else {
+            return None;
         }
-        return None;
-    }
-    match client.get_mp4_url(&video.url).await {
-        Ok(mp4) if mp4.starts_with("http") && (mp4.contains(".mp4") || mp4.contains(".m3u8")) => Some(mp4),
+    } else {
+        match client.get_mp4_url(&video.url).await {
+            Ok(mp4) if mp4.starts_with("http") && (mp4.contains(".mp4") || mp4.contains(".m3u8")) => mp4,
+            _ => {
+                warn!("Skipping unverified/non-video Indian entry: {} ({})", video.title, video.url);
+                return None;
+            }
+        }
+    };
+
+    match client.check_mp4_quality(&mp4_url).await {
+        Ok(true) => Some(mp4_url),
         _ => {
-            warn!("Skipping unverified/non-video Indian entry: {} ({})", video.title, video.url);
+            warn!("Skipping low-quality/small (< 2MB) Indian entry: {} ({})", video.title, mp4_url);
             None
         }
     }
