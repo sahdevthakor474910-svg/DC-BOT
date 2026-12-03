@@ -95,7 +95,7 @@ pub async fn status(ctx: Context<'_>) -> Result<(), Error> {
         .field("😄 Emojis",           emoji_list,                               true)
         .field("🎯 Reaction Targets", format!("• **Channels:** {}\n• **Users:** {}", ch_list, user_list), false)
         .footer(serenity::CreateEmbedFooter::new(
-            "Memes: 60s • News: 5min • Free Games: 15min • JAV: 15min • Indian: 20min • Porn: 20min • OK.XXX: 25min • CoC: 10min | /setup • /post"
+            "Memes: 60s • News: 5min • Free Games: 15min • JAV: 15min • Indian: 10min • Porn: 20min • OK.XXX: 25min • CoC: 10min | /setup • /post"
         ));
 
     ctx.send(poise::CreateReply::default().embed(embed)).await?;

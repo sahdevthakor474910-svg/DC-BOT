@@ -504,7 +504,7 @@ fn build_framework(bot_data: Data) -> poise::Framework<Data, Error> {
                     let h = Arc::clone(&http);
                     tokio::spawn(async move { indian::task::run(d, h).await });
                 }
-                info!("⏱️  Indian Viral MMS task spawned (every 20 min — RedTube API)");
+                info!("⏱️  Indian Viral MMS task spawned (2 videos every 10 min — FsiBlog + Telegram)");
 
                 Ok(bot_data)
             })

@@ -29,9 +29,9 @@ pub async fn run_once(data: &Data, http: &Arc<serenity::Http>, force: bool) -> R
         .unwrap_or_default()
         .as_secs();
 
-    let start_query_idx = ((now_secs / 1200) as usize) % INDIAN_SEARCHES.len();
+    let start_query_idx = ((now_secs / 600) as usize) % INDIAN_SEARCHES.len();
 
-    for page in 1..=5 {
+    for page in 1..=8 {
         for q_offset in 0..INDIAN_SEARCHES.len() {
             let query = INDIAN_SEARCHES[(start_query_idx + q_offset) % INDIAN_SEARCHES.len()];
             let videos = match client.fetch_indian_videos(query, 10, page).await {
@@ -60,9 +60,9 @@ pub async fn run_with_query(
     tick_with_query(data, http, &client, query, page, force).await
 }
 
-/// Background task — runs every 20 minutes.
+/// Background task — posts up to 2 videos every 10 minutes.
 pub async fn run(data: Data, http: Arc<serenity::Http>) {
-    info!("🇮🇳 Indian Viral MMS task started (every 20 min)");
+    info!("🇮🇳 Indian Viral MMS task started (2 videos every 10 min)");
 
     let client = match IndianClient::new() {
         Ok(c) => c,
@@ -76,13 +76,13 @@ pub async fn run(data: Data, http: Arc<serenity::Http>) {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    // Deterministic start offset based on 20-min intervals since epoch to prevent restart resets
-    let mut tick_idx: usize = ((now_secs / 1200) % 100) as usize;
+    // Deterministic start offset based on 10-min intervals since epoch to prevent restart resets
+    let mut tick_idx: usize = ((now_secs / 600) % 100) as usize;
 
     loop {
-        // Always prioritize newest page (1), advancing to 2..=5 only if page 1 items were already seen
+        // Always prioritize newest page (1), advancing to 2..=8 only if page 1 items were already seen
         let mut posted_any = false;
-        for page in 1..=5 {
+        for page in 1..=8 {
             for offset in 0..4 {
                 let query = INDIAN_SEARCHES[(tick_idx + offset) % INDIAN_SEARCHES.len()];
                 match tick_with_query(&data, &http, &client, query, page, false).await {
@@ -109,7 +109,7 @@ pub async fn run(data: Data, http: Arc<serenity::Http>) {
             warn!("Could not prune seen_telegram: {}", e);
         }
 
-        tokio::time::sleep(Duration::from_secs(20 * 60)).await;
+        tokio::time::sleep(Duration::from_secs(10 * 60)).await;
     }
 }
 

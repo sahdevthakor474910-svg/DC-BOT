@@ -58,7 +58,7 @@ pub async fn setup(
     #[description = "🎬 Porn Clips channel — must be Age-Restricted! (short reels — every 10 min)"]
     pornclips: Option<serenity::GuildChannel>,
 
-    #[description = "🇮🇳 Indian Viral MMS channel — must be Age-Restricted! (viral mms, instagram leaks — every 20 min)"]
+    #[description = "🇮🇳 Indian Viral MMS channel — must be Age-Restricted! (2 videos every 10 min)"]
     indian: Option<serenity::GuildChannel>,
 ) -> Result<(), Error> {
     let guild_id = ctx.guild_id().unwrap().to_string();
@@ -264,7 +264,7 @@ pub async fn setup(
         match ensure_nsfw(ctx, ch).await {
             Ok(_) => {
                 queries::set_indian_channel(db, &guild_id, Some(ch.id.to_string().as_str())).await?;
-                lines.push(format!("🇮🇳  **Indian Viral MMS** → {} *(viral mms & instagram leaks — every 20 min)*", ch.id.mention()));
+                lines.push(format!("🇮🇳  **Indian Viral MMS** → {} *(2 videos every 10 min)*", ch.id.mention()));
             }
             Err(warn_msg) => {
                 warnings.push(format!("⚠️  **Indian Viral MMS** warning: {}", warn_msg));
@@ -355,7 +355,7 @@ pub async fn setup_indian(
             queries::set_indian_channel(db, &guild_id, Some(channel.id.to_string().as_str())).await?;
             ctx.say(format!(
                 "✅ 🇮🇳 **Indian Viral MMS channel set to {}**!\n\
-                 • Mid and long-length Indian viral MMS videos will post here automatically every 20 min.\n\
+                 • Indian viral MMS videos will post here automatically (2 videos every 10 min).\n\
                  • Run `/post category: Indian Viral MMS` to post right now!",
                 channel.id.mention()
             )).await?;
@@ -364,7 +364,7 @@ pub async fn setup_indian(
             queries::set_indian_channel(db, &guild_id, Some(channel.id.to_string().as_str())).await?;
             ctx.say(format!(
                 "⚠️ **Indian Viral MMS channel set to {}**, but note: {}\n\
-                 • Mid and long-length Indian viral MMS videos will post here every 20 min.",
+                 • Indian viral MMS videos will post here automatically (2 videos every 10 min).",
                 channel.id.mention(),
                 warn_msg
             )).await?;
