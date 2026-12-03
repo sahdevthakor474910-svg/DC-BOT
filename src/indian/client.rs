@@ -22,7 +22,8 @@ pub const INDIAN_SEARCHES: &[&str] = &[
     "mizoram",
     "delhi",
     "mumbai",
-    "bangalore",
+    "chandigarh",
+    "kolkata",
     "nri",
     "instagram",
     "chamet",
@@ -558,6 +559,34 @@ pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
         return false;
     }
 
+    // 2b. South Indian regional blacklist:
+    const SOUTH_INDIAN_BLACKLIST: &[&str] = &[
+        "south indian", "south-indian", "tamil", "telugu", "mallu", "malayali",
+        "malayalam", "kerala", "kannada", "chennai", "hyderabad", "bangalore",
+        "bengaluru", "coimbatore", "kochi", "andhra", "telangana", "madras",
+    ];
+
+    if SOUTH_INDIAN_BLACKLIST.iter().any(|&w| combined.contains(w)) {
+        return false;
+    }
+
+    // 2c. Plus-size / heavy-set & dark-skin / unattractive-tag blacklist (word-boundary safe):
+    const BODY_TONE_WORDS: &[&str] = &[
+        "chubby", "bbw", "moti", "fat", "obese", "plump", "overweight",
+        "heavy", "kali", "kaali", "ugly",
+    ];
+    let has_excluded_word = combined
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| BODY_TONE_WORDS.contains(&tok));
+    if has_excluded_word
+        || combined.contains("plus size")
+        || combined.contains("plus-size")
+        || combined.contains("dark skin")
+        || combined.contains("dark-skin")
+    {
+        return false;
+    }
+
     // 3. Fake / Clickbait / Compilation / Celebrity Bait blacklist:
     const CLICKBAIT_BLACKLIST: &[&str] = &[
         "merged", "compilation", "payal gaming", "anjali arora", "kacha badam",
@@ -622,11 +651,11 @@ pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
 
     // 8. Positive Modern Indian / North-East / Gen-Z identifier (MUST match at least one):
     const INDIAN_IDENTIFIERS: &[&str] = &[
-        "indian", "desi", "mms", "mallu", "tamil", "telugu", "kavya",
+        "indian", "desi", "mms", "kavya",
         "poonam", "priya", "neha", "puja", "pooja", "anjali", "bengali",
-        "marathi", "punjabi", "kannada", "gujarati", "pakistani", "hindi",
-        "delhi", "mumbai", "bangalore", "kolkata", "pune", "hyderabad",
-        "chennai", "jaipur", "kerala", "chudai", "scandal", "leaked",
+        "marathi", "punjabi", "gujarati", "pakistani", "hindi",
+        "delhi", "mumbai", "kolkata", "pune", "chandigarh",
+        "jaipur", "chudai", "scandal", "leaked",
         "college", "girlfriend", "baddie", "viral video", "viral mms",
         "sharma", "verma", "singh", "patel", "gupta", "kumar", "kaur",
         "instagram", "snapchat", "chamet", "video call", "disappearing",
@@ -685,6 +714,19 @@ mod tests {
         // Gay / Trans should be rejected
         assert!(!is_authentic_real_indian_mms("Indian trans woman blowjob", ""));
 
+        // South Indian regional content should be rejected
+        assert!(!is_authentic_real_indian_mms("21yo mallu girlfriend showing untouched nude boobs", ""));
+        assert!(!is_authentic_real_indian_mms("Tamil girl squirting after fingering", ""));
+        assert!(!is_authentic_real_indian_mms("Famous Telugu college girl viral video", ""));
+        assert!(!is_authentic_real_indian_mms("Hot Indian girl", "https://www.fsiblogmms.com/south-indian/hot-girl/"));
+
+        // Plus-size / dark-skin / unattractive-tag filters should reject without false-positives on "emotional"
+        assert!(!is_authentic_real_indian_mms("Chubby Indian girlfriend video", ""));
+        assert!(!is_authentic_real_indian_mms("BBW desi girl viral video", ""));
+        assert!(!is_authentic_real_indian_mms("Moti Indian girl selfie video", ""));
+        assert!(!is_authentic_real_indian_mms("Dark skin Indian girl mms", ""));
+        assert!(is_authentic_real_indian_mms("Emotional Indian college girlfriend video", ""));
+
         // Genuine Gen-Z / North-East / College Indian MMS should be accepted
         assert!(is_authentic_real_indian_mms("Big boobs Tripura girl taking her topless viral selfie", ""));
         assert!(is_authentic_real_indian_mms("Virgin Northeast college girl stripping nude show", ""));
@@ -692,7 +734,7 @@ mod tests {
         assert!(is_authentic_real_indian_mms("Indian baddie dick sucking POV viral MMS shared online", ""));
         assert!(is_authentic_real_indian_mms("Girlfriend sex video shared in disappearing mode to friend", ""));
         assert!(is_authentic_real_indian_mms("Hairy pussy unmarried girl nude video making for lover", "https://www.fsiblogmms.com/mms/hairy-pussy-unmarried-girl-nude-video/"));
-        assert!(is_authentic_real_indian_mms("21yo mallu girlfriend showing untouched nude boobs", ""));
+        assert!(is_authentic_real_indian_mms("20yo slim Punjabi girlfriend showing boobs on video call", ""));
     }
 
     #[test]
