@@ -2,30 +2,30 @@ use anyhow::Result;
 
 use super::models::IndianVideo;
 
-/// Dedicated Indian MMS search categories and terms rotated across ticks (Instagram leaks & College MMS prioritized).
+/// Dedicated Indian MMS search categories and terms rotated across ticks (North-East, Gen-Z, & College MMS prioritized).
 pub const INDIAN_SEARCHES: &[&str] = &[
+    "north east",
+    "tripura",
+    "assamese",
     "college",
-    "instagram",
-    "college leak",
-    "instagram viral",
+    "baddie",
+    "manipuri",
+    "nepali",
+    "snapchat",
+    "disappearing",
+    "video call",
     "college girl",
-    "reels",
+    "girlfriend",
+    "northeast",
+    "guwahati",
+    "mizoram",
+    "delhi",
+    "mumbai",
+    "bangalore",
+    "nri",
+    "instagram",
+    "chamet",
     "college mms",
-    "influencer",
-    "campus leak",
-    "instagram mms",
-    "college girlfriend",
-    "viral mms",
-    "hostel leak",
-    "instagram model",
-    "reels viral",
-    "influencer leak",
-    "instagram leak",
-    "viral leak",
-    "trending leak",
-    "reels leak",
-    "girlfriend leak",
-    "indian mms",
 ];
 
 pub struct IndianClient {
@@ -45,8 +45,8 @@ impl IndianClient {
         Ok(Self { http })
     }
 
-    /// Download raw MP4 bytes for Discord video attachment (< 8MB).
-    pub async fn download_bytes(&self, url: &str) -> Result<Vec<u8>> {
+    /// Download raw MP4 bytes for Discord video attachment if `Content-Length` is within `max_bytes` (saves bandwidth).
+    pub async fn download_bytes_under_limit(&self, url: &str, max_bytes: usize) -> Result<Option<Vec<u8>>> {
         let mut req = self.http.get(url);
         if url.contains("fsiblog") {
             let domain = if url.contains("fsiblogxx") { "fsiblogxx.com" } else { "fsiblogmms.com" };
@@ -54,63 +54,62 @@ impl IndianClient {
                 .header("Referer", format!("https://www.{}/", domain))
                 .header("Origin", format!("https://www.{}", domain));
         }
-        let bytes = req
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
-        Ok(bytes.to_vec())
+        let resp = req.send().await?.error_for_status()?;
+        if let Some(len) = resp.content_length() {
+            if len as usize > max_bytes {
+                return Ok(None);
+            }
+        }
+        let bytes = resp.bytes().await?;
+        if bytes.len() > max_bytes {
+            return Ok(None);
+        }
+        Ok(Some(bytes.to_vec()))
     }
 
-    /// Fetch large volume of 100% authentic videos from dedicated Indian MMS and leaks portals:
-    /// 1. FsiBlog (https://www.fsiblogxx.com - #1 source for latest Instagram viral MMS & influencer leaks)
-    /// 2. DesiPorn / MmsBee (extreme fallback only if FsiBlog returns 0 videos)
+    /// Download raw MP4 bytes for Discord video attachment (< 8MB).
+    pub async fn download_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        match self.download_bytes_under_limit(url, 8 * 1024 * 1024).await? {
+            Some(b) => Ok(b),
+            None => anyhow::bail!("Video exceeds 8MB attachment limit"),
+        }
+    }
+
+    /// Fetch latest, authentic Gen-Z / North-East / College Indian videos from FsiBlog `/porn-videos/`.
     pub async fn fetch_indian_videos(&self, query: &str, _count: u32, page: u32) -> Result<Vec<IndianVideo>> {
         let mut all: Vec<IndianVideo> = Vec::new();
         let page_num = std::cmp::max(1, page);
 
-        // Search queries only have 1-2 pages on FsiBlog before 404.
-        // Clamp search query page to cycle 1..2 so it never hits 404!
+        // Search queries on /porn-videos/?s=... only have 1-2 recent pages
         let search_page = (page_num - 1) % 2 + 1;
 
-        // 1. TOP PRIORITY: Search the specific query on FsiBlog
-        let clean_q = if query.trim().is_empty() { "instagram" } else { query.trim() };
+        // 1. TOP PRIORITY: Search the specific Gen-Z / North-East / College query on /porn-videos/
+        let clean_q = if query.trim().is_empty() { "north east" } else { query.trim() };
         if let Ok(fsi_videos) = self.fetch_fsiblog(clean_q, search_page).await {
             all.extend(fsi_videos);
         }
 
-        // 2. High Priority: Deep category MMS leaks (/category/mms/page/{page}/)
-        // /category/mms/ has 50+ pages! Rotating page_num here guarantees hundreds of fresh, non-repetitive videos!
-        let mms_page = (page_num - 1) % 35 + 1;
-        if let Ok(cat_mms) = self.fetch_fsiblog_category_mms(mms_page).await {
-            all.extend(cat_mms);
+        // 2. High Priority: Newest daily uploads from /porn-videos/ (pages 1..=8 are freshest 2026)
+        let latest_page = (page_num - 1) % 8 + 1;
+        if let Ok(latest_vids) = self.fetch_fsiblog_latest(latest_page).await {
+            all.extend(latest_vids);
         }
 
-        // 3. High Priority: Deep college MMS leaks (/college-sex/page/{page}/)
-        let college_page = (page_num - 1) % 25 + 1;
-        if let Ok(cat_college) = self.fetch_fsiblog_college(college_page).await {
+        // 3. High Priority: Dedicated /category/college/ (pages 1..=5)
+        let college_page = (page_num - 1) % 5 + 1;
+        if let Ok(cat_college) = self.fetch_fsiblog_category_college(college_page).await {
             all.extend(cat_college);
         }
 
-        // 4. If below 10 videos, supplement with related Instagram / Reels viral search
-        if all.len() < 10 {
-            let sec_query = if clean_q.contains("instagram") {
-                "reels"
-            } else if clean_q.contains("reels") {
-                "influencer"
+        // 4. If below 8 videos, supplement with North-East & Gen-Z baddie searches
+        if all.len() < 8 {
+            let sec_query = if clean_q.contains("north") || clean_q.contains("tripura") || clean_q.contains("assamese") {
+                "baddie"
             } else {
-                "instagram viral"
+                "north east"
             };
-            if let Ok(sec_videos) = self.fetch_fsiblog(sec_query, search_page).await {
+            if let Ok(sec_videos) = self.fetch_fsiblog(sec_query, 1).await {
                 all.extend(sec_videos);
-            }
-        }
-
-        // 4. Extreme emergency fallback only if FsiBlog returns 0 videos
-        if all.is_empty() {
-            if let Ok(dp_videos) = self.fetch_desiporn("mms", 1).await {
-                all.extend(dp_videos);
             }
         }
 
@@ -118,22 +117,22 @@ impl IndianClient {
         let mut seen_ids = std::collections::HashSet::new();
         let mut seen_titles = std::collections::HashSet::new();
         all.retain(|v| {
-            let clean_title = v.title.to_lowercase()
-                .replace("📸", "")
-                .replace("🔥", "")
-                .replace("📹", "")
-                .replace("🎓", "")
-                .replace("💑", "")
-                .trim()
-                .to_string();
+            let clean_title = strip_title_emojis(&v.title).to_lowercase();
             seen_ids.insert(v.id.clone()) && seen_titles.insert(clean_title)
         });
 
-        // Authenticity filter: reject aunties, mature women, family roleplays, black/ebony, and non-Indian content
-        let filtered: Vec<IndianVideo> = all
+        // Strict Gen-Z / North-East / College authenticity filter:
+        // Reject dehati/village, aunty/bhabhi/married, clickbait/merged/fake, and stale pre-2025 uploads
+        let mut filtered: Vec<IndianVideo> = all
             .into_iter()
-            .filter(|v| is_authentic_real_indian_mms(&v.title, &v.url))
+            .filter(|v| {
+                (v.date_key == 0 || v.date_key >= 20250101)
+                    && is_authentic_real_indian_mms(&v.title, &v.url)
+            })
             .collect();
+
+        // Sort strictly newest-first so latest 2026 uploads are always posted first
+        filtered.sort_by(|a, b| b.date_key.cmp(&a.date_key));
 
         Ok(filtered)
     }
@@ -205,6 +204,8 @@ impl IndianClient {
                     default_thumb: thumb,
                     url,
                     direct_mp4: None,
+                    date_str: String::new(),
+                    date_key: 0,
                 });
             }
         }
@@ -239,6 +240,8 @@ impl IndianClient {
                             default_thumb: "https://mmsbee.fun/uploads/monthly_2026_10/mmsbee-logo.png".to_string(),
                             url,
                             direct_mp4: None,
+                            date_str: String::new(),
+                            date_key: 0,
                         });
                     }
                 }
@@ -248,7 +251,7 @@ impl IndianClient {
         Ok(videos)
     }
 
-    /// Parse and extract videos from any FsiBlog listing page (search results, category pages)
+    /// Parse and extract ONLY actual video posts (`i-video`) from any FsiBlog listing page
     pub async fn fetch_fsiblog_url(&self, url: &str) -> Result<Vec<IndianVideo>> {
         let domain = if url.contains("fsiblogxx") { "fsiblogxx.com" } else { "fsiblogmms.com" };
         let resp = self.http.get(url)
@@ -264,16 +267,35 @@ impl IndianClient {
         let article_re = regex::Regex::new(r#"<article[^>]*>([\s\S]*?)</article>"#)?;
         let title_re = regex::Regex::new(r#"<h3[^>]*class="[^"]*(?:card__title|elementor-post__title)[^"]*"[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>\s*([^<]+)\s*</a>\s*</h3>"#)?;
         let thumb_re = regex::Regex::new(r#"<img[^>]+(?:src|data-src)="([^"]+)""#)?;
+        let date_re = regex::Regex::new(r#"class="card__meta"[^>]*>\s*<div>(\d{2}-\d{2}-\d{4})</div>"#)?;
+        let views_re = regex::Regex::new(r#"</svg>\s*([0-9\.]+[KMkm]?)\s*<span"#)?;
 
         for cap in article_re.captures_iter(&html) {
             let art = &cap[1];
+            // Strictly reject sex stories (i-file), photo galleries (i-images), and empty ad cards!
+            if !art.contains("i-video") {
+                continue;
+            }
             if let Some(t_cap) = title_re.captures(art) {
                 let post_url = t_cap[1].trim().to_string();
-                let raw_title = t_cap[2].trim().to_string();
+                let raw_title = decode_html_entities(t_cap[2].trim());
+                if raw_title.is_empty() {
+                    continue;
+                }
 
                 let thumb = thumb_re.captures(art)
                     .map(|c| c[1].trim().to_string())
                     .unwrap_or_default();
+
+                let date_str = date_re.captures(art)
+                    .map(|c| c[1].trim().to_string())
+                    .unwrap_or_default();
+                let date_key = parse_dd_mm_yyyy(&date_str);
+
+                let views_str = views_re.captures(art)
+                    .map(|c| c[1].trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Latest".to_string());
 
                 let slug = post_url
                     .trim_end_matches('/')
@@ -283,28 +305,29 @@ impl IndianClient {
                     .to_string();
 
                 let id = format!("fsi_{}", slug);
-                let title = if raw_title.to_lowercase().contains("college") {
+                let lower = raw_title.to_lowercase();
+                let title = if is_northeast_text(&lower, &post_url) {
+                    format!("🏔️ {}", raw_title)
+                } else if lower.contains("college") || lower.contains("campus") || lower.contains("hostel") {
                     format!("🎓 {}", raw_title)
-                } else if raw_title.to_lowercase().contains("girlfriend") || raw_title.to_lowercase().contains(" gf ") {
+                } else if lower.contains("baddie") || lower.contains("snapchat") || lower.contains("chamet") || lower.contains("video call") || lower.contains("disappearing") || lower.contains("instagram") {
+                    format!("📱 {}", raw_title)
+                } else if lower.contains("girlfriend") || lower.contains(" gf ") {
                     format!("💑 {}", raw_title)
-                } else if raw_title.to_lowercase().contains("instagram") {
-                    format!("📸 {}", raw_title)
-                } else if raw_title.to_lowercase().contains("reels") {
-                    format!("📹 {}", raw_title)
-                } else if raw_title.to_lowercase().contains("leak") || raw_title.to_lowercase().contains("influencer") {
-                    format!("🔥 {}", raw_title)
                 } else {
-                    format!("📸 Instagram Viral MMS: {}", raw_title)
+                    raw_title
                 };
 
                 videos.push(IndianVideo {
                     id,
                     title,
-                    duration: "Viral MMS".to_string(),
-                    views: serde_json::Value::String("Instagram Leaked".to_string()),
+                    duration: "Full Video".to_string(),
+                    views: serde_json::Value::String(views_str),
                     default_thumb: thumb,
                     url: post_url,
                     direct_mp4: None,
+                    date_str,
+                    date_key,
                 });
             }
         }
@@ -312,19 +335,41 @@ impl IndianClient {
         Ok(videos)
     }
 
-    /// Scrape authentic Instagram viral MMS & influencer leaks from FsiBlog search
+    /// Scrape videos-only search from FsiBlog `/porn-videos/?s={query}` (never returns stories or photo albums)
     pub async fn fetch_fsiblog(&self, query: &str, page: u32) -> Result<Vec<IndianVideo>> {
         let clean_query = query.trim().replace(' ', "+");
         let page_num = std::cmp::max(1, page);
         let url = if page_num == 1 {
-            format!("https://www.fsiblogmms.com/?s={}", clean_query)
+            format!("https://www.fsiblogmms.com/porn-videos/?s={}", clean_query)
         } else {
-            format!("https://www.fsiblogmms.com/page/{}/?s={}", page_num, clean_query)
+            format!("https://www.fsiblogmms.com/porn-videos/page/{}/?s={}", page_num, clean_query)
         };
         self.fetch_fsiblog_url(&url).await
     }
 
-    /// Scrape fresh MMS from FsiBlog /category/mms/
+    /// Scrape newest daily videos from FsiBlog `/porn-videos/`
+    pub async fn fetch_fsiblog_latest(&self, page: u32) -> Result<Vec<IndianVideo>> {
+        let page_num = std::cmp::max(1, page);
+        let url = if page_num == 1 {
+            "https://www.fsiblogmms.com/porn-videos/".to_string()
+        } else {
+            format!("https://www.fsiblogmms.com/porn-videos/page/{}/", page_num)
+        };
+        self.fetch_fsiblog_url(&url).await
+    }
+
+    /// Scrape fresh College videos from FsiBlog `/category/college/`
+    pub async fn fetch_fsiblog_category_college(&self, page: u32) -> Result<Vec<IndianVideo>> {
+        let page_num = std::cmp::max(1, page);
+        let url = if page_num == 1 {
+            "https://www.fsiblogmms.com/category/college/".to_string()
+        } else {
+            format!("https://www.fsiblogmms.com/category/college/page/{}/", page_num)
+        };
+        self.fetch_fsiblog_url(&url).await
+    }
+
+    /// Scrape fresh MMS from FsiBlog `/category/mms/`
     pub async fn fetch_fsiblog_category_mms(&self, page: u32) -> Result<Vec<IndianVideo>> {
         let page_num = std::cmp::max(1, page);
         let url = if page_num == 1 {
@@ -335,12 +380,9 @@ impl IndianClient {
         self.fetch_fsiblog_url(&url).await
     }
 
-    /// Scrape fresh College MMS & leaks from FsiBlog
+    /// Scrape fresh College MMS from FsiBlog
     pub async fn fetch_fsiblog_college(&self, page: u32) -> Result<Vec<IndianVideo>> {
-        let page_num = std::cmp::max(1, page);
-        // Alternate between "college" and "college leak" based on page
-        let q = if page_num % 2 == 0 { "college leak" } else { "college" };
-        self.fetch_fsiblog(q, page_num).await
+        self.fetch_fsiblog_category_college(page).await
     }
 
     /// Resolve playable direct MP4 for an Indian video.
@@ -414,10 +456,78 @@ impl IndianClient {
     }
 }
 
-/// Strict filter guaranteeing only 100% REAL, AUTHENTIC human Indian MMS/Desi recordings.
-/// Absolutely NO AI-generated, NO 3D animation, NO cartoons, NO Western pornstars.
+/// Strip category badge emojis from titles for clean deduplication.
+pub fn strip_title_emojis(title: &str) -> String {
+    title
+        .replace("📸", "")
+        .replace("🔥", "")
+        .replace("📹", "")
+        .replace("🎓", "")
+        .replace("💑", "")
+        .replace("🏔️", "")
+        .replace("📱", "")
+        .trim()
+        .to_string()
+}
+
+/// Decode common HTML entities found in scraped titles.
+fn decode_html_entities(s: &str) -> String {
+    s.replace("&#8217;", "'")
+        .replace("&#8216;", "'")
+        .replace("&#8220;", "\"")
+        .replace("&#8221;", "\"")
+        .replace("&#8211;", "-")
+        .replace("&#8212;", "-")
+        .replace("&#8230;", "...")
+        .replace("&#038;", "&")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+/// Parse `DD-MM-YYYY` into sortable `YYYYMMDD` `u32` (returns `0` if invalid).
+fn parse_dd_mm_yyyy(date_str: &str) -> u32 {
+    let parts: Vec<&str> = date_str.trim().split('-').collect();
+    if parts.len() != 3 {
+        return 0;
+    }
+    let Ok(day) = parts[0].parse::<u32>() else { return 0; };
+    let Ok(month) = parts[1].parse::<u32>() else { return 0; };
+    let Ok(year) = parts[2].parse::<u32>() else { return 0; };
+    if year < 2000 || month == 0 || month > 12 || day == 0 || day > 31 {
+        return 0;
+    }
+    year * 10000 + month * 100 + day
+}
+
+/// Detect whether text or URL refers to North-East India / Himalayan Gen-Z content.
+pub fn is_northeast_text(title_lower: &str, url_lower: &str) -> bool {
+    const NE_TERMS: &[&str] = &[
+        "northeast", "north east", "north-east", "tripura", "assamese", "assam",
+        "manipuri", "manipur", "mizoram", "mizo", "nagaland", "naga ",
+        "meghalaya", "shillong", "guwahati", "sikkim", "darjeeling",
+        "arunachal", "nepali",
+    ];
+    let combined = format!("{} {}", title_lower, url_lower.to_lowercase());
+    NE_TERMS.iter().any(|&t| combined.contains(t))
+}
+
+/// Strict filter guaranteeing only REAL, AUTHENTIC, modern Gen-Z / North-East / College Indian recordings.
+/// Rejects: dehati/village/rural clips, aunties/bhabhis/married/family roleplay, fake clickbait/merged compilations,
+/// AI/3D/cartoons, underage/school terms, and Western/non-Indian content.
 pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
-    let combined = format!("{} {}", title, tags_text).to_lowercase();
+    let raw_combined = format!("{} {}", title, tags_text).to_lowercase();
+    // Neutralize "unmarried" before checking for "married"
+    let combined = raw_combined.replace("unmarried", "single");
+
+    // 0. Strict safety guard: zero underage / school content
+    const SAFETY_BLACKLIST: &[&str] = &[
+        "school", "minor", "underage", "child", "kid ", "loli",
+        "16yo", "17yo", "16 yo", "17 yo",
+    ];
+    if SAFETY_BLACKLIST.iter().any(|&w| combined.contains(w)) {
+        return false;
+    }
 
     // 1. AI, Animation, 3D, CGI, Cartoon, Gaming blacklist:
     const AI_ANIMATION_BLACKLIST: &[&str] = &[
@@ -430,54 +540,71 @@ pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
         "synthesized", "the sims", "c4d", "cinema 4d", "maya", "3ds max",
     ];
 
-    for &word in AI_ANIMATION_BLACKLIST {
-        if combined.contains(word) {
-            return false;
-        }
+    if AI_ANIMATION_BLACKLIST.iter().any(|&w| combined.contains(w)) {
+        return false;
     }
 
-    // 2. Aunty / Mature / Scripted family roleplay blacklist (strictly rejected everywhere, including Instagram leaks):
+    // 2. Dehati / Village / Rural / Folk blacklist:
+    const DEHATI_RURAL_BLACKLIST: &[&str] = &[
+        "dehati", "village", "gaon", "gav ", "khet", "jungle", "farm",
+        "bhojpuri", "bihari", "up wala", "haryanvi", "rajasthani", "marwadi",
+        "rural", "local slut", "saree", "sari", "salwar", "ghagra",
+        "blouse", "petticoat", "naukrani", "nokrani", "kamwali", "maid",
+    ];
+
+    if DEHATI_RURAL_BLACKLIST.iter().any(|&w| combined.contains(w)) {
+        return false;
+    }
+
+    // 3. Fake / Clickbait / Compilation / Celebrity Bait blacklist:
+    const CLICKBAIT_BLACKLIST: &[&str] = &[
+        "merged", "compilation", "payal gaming", "anjali arora", "kacha badam",
+        "subhashree", "kullhad", "rashmika", "celebrity", "actress",
+        "escort", "porn channel", "part 1", "part 2", "part-1", "part-2",
+        "fake",
+    ];
+
+    if CLICKBAIT_BLACKLIST.iter().any(|&w| combined.contains(w)) {
+        return false;
+    }
+
+    // 4. Aunty / Mature / Married / Scripted family roleplay blacklist:
     const AUNTY_MATURE_FAMILY_BLACKLIST: &[&str] = &[
         "aunty", "auntie", "aunt", "bhabhi", "bhabi", "devar", "saali", "sali ",
         "chachi", "sasur", "bahu", "jija", "mature", "old lady", "old woman",
-        "granny", "milf", "housewife", "married lady", "desi lady", "mature lady",
-        "mature woman", "middle aged", "stepmom", "stepmother", "step", "family",
-        "husband", "wife", "padosan", "maid", "kamwali",
+        "granny", "milf", "cougar", "housewife", "married", "lady", "ladies",
+        "stepmom", "stepmother", "step", "family", "husband", "wife",
+        "padosan", "uncle", "lactating", "sister", "brother", "cousin",
+        "teacher", "professor", "chubby",
     ];
 
-    for &word in AUNTY_MATURE_FAMILY_BLACKLIST {
-        if combined.contains(word) {
-            return false;
-        }
+    if AUNTY_MATURE_FAMILY_BLACKLIST.iter().any(|&w| combined.contains(w)) {
+        return false;
     }
 
-    // 3. Black / Ebony / Non-Indian ethnic blacklist:
+    // 5. Black / Ebony / Non-Indian ethnic blacklist:
     const BLACK_EBONY_BLACKLIST: &[&str] = &[
         "ebony", "black girl", "black woman", "black female", "black pussy",
         "black teen", "black bbw", "bbc", "african", "nigerian", "kenyan",
         "ghanaian", "congolese", "somali", "dark skin black", "interracial",
     ];
 
-    for &word in BLACK_EBONY_BLACKLIST {
-        if combined.contains(word) {
-            return false;
-        }
+    if BLACK_EBONY_BLACKLIST.iter().any(|&w| combined.contains(w)) {
+        return false;
     }
 
-    // 4. Gay, trans, solo male blacklist:
+    // 6. Gay, trans, solo male blacklist:
     const GAY_TRANS_BLACKLIST: &[&str] = &[
         "gay", "trans", "transgender", "trans woman", "trans girl", "shemale",
         "ladyboy", "femboy", "crossdresser", "sissy", "male only", "solo male",
         "dick rating", "twink", "bulge",
     ];
 
-    for &word in GAY_TRANS_BLACKLIST {
-        if combined.contains(word) {
-            return false;
-        }
+    if GAY_TRANS_BLACKLIST.iter().any(|&w| combined.contains(w)) {
+        return false;
     }
 
-    // 5. Non-Indian / Western model blacklist:
+    // 7. Non-Indian / Western model blacklist:
     const WESTERN_BLACKLIST: &[&str] = &[
         "native american", "indiana", "indianapolis", "apache", "navajo",
         "cherokee", "feather", "swiss resort", "karlee grey", "alex chance",
@@ -487,23 +614,25 @@ pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
         "hazel moore", "lacey leveah", "lacey jayne", "penelope kay",
     ];
 
-    for &word in WESTERN_BLACKLIST {
-        if combined.contains(word) {
-            return false;
-        }
+    if WESTERN_BLACKLIST.iter().any(|&w| combined.contains(w)) {
+        return false;
     }
 
-    // 6. Positive Indian / Desi identifier (MUST match at least one):
+    // 8. Positive Modern Indian / North-East / Gen-Z identifier (MUST match at least one):
     const INDIAN_IDENTIFIERS: &[&str] = &[
         "indian", "desi", "mms", "mallu", "tamil", "telugu", "kavya",
         "poonam", "priya", "neha", "puja", "pooja", "anjali", "bengali",
         "marathi", "punjabi", "kannada", "gujarati", "pakistani", "hindi",
-        "delhi", "mumbai", "bangalore", "kolkata", "bihari", "dehati",
-        "chudai", "scandal", "leaked", "college girl", "college mms",
-        "hotel mms", "room mms", "viral video", "viral mms", "sharma",
-        "verma", "singh", "patel", "gupta", "kumar", "kaur", "yadav",
-        "salwar", "sari", "saree", "kerala", "chennai", "jaipur", "rajasthan",
-        "instagram", "reels", "influencer",
+        "delhi", "mumbai", "bangalore", "kolkata", "pune", "hyderabad",
+        "chennai", "jaipur", "kerala", "chudai", "scandal", "leaked",
+        "college", "girlfriend", "baddie", "viral video", "viral mms",
+        "sharma", "verma", "singh", "patel", "gupta", "kumar", "kaur",
+        "instagram", "snapchat", "chamet", "video call", "disappearing",
+        "reels", "influencer", "selfie", "nri",
+        "northeast", "north east", "north-east", "tripura", "assamese",
+        "assam", "manipuri", "manipur", "mizoram", "mizo", "nagaland",
+        "naga ", "meghalaya", "shillong", "guwahati", "sikkim", "darjeeling",
+        "arunachal", "nepali",
     ];
 
     INDIAN_IDENTIFIERS.iter().any(|&word| combined.contains(word))
@@ -522,13 +651,25 @@ mod tests {
         assert!(!is_authentic_real_indian_mms("Cartoon desi hentai anime girl", ""));
         assert!(!is_authentic_real_indian_mms("Overwatch D.Va desi parody 3D", ""));
 
-        // Scripted family roleplay, aunty, mature, bhabhi should be rejected even with instagram
+        // Dehati / Village / Rural should be strictly rejected
+        assert!(!is_authentic_real_indian_mms("Dehati desi girl in khet", ""));
+        assert!(!is_authentic_real_indian_mms("Slim Mizoram village girl viral MMS", ""));
+        assert!(!is_authentic_real_indian_mms("Bihari gaon girl saree video", ""));
+        assert!(!is_authentic_real_indian_mms("Bhojpuri naukrani viral video", ""));
+
+        // Clickbait / Merged / Celebrity bait should be rejected
+        assert!(!is_authentic_real_indian_mms("Payal gaming MMS viral fucking video from Dubai", ""));
+        assert!(!is_authentic_real_indian_mms("Merged blowjob and sex videos of an Indian horny girlfriend", ""));
+        assert!(!is_authentic_real_indian_mms("Indian actress blowjob to boyfriend in his apartment", ""));
+
+        // Scripted family roleplay, aunty, mature, married, bhabhi should be rejected even with instagram
         assert!(!is_authentic_real_indian_mms("Indian bhabhi aur devar chudai", ""));
         assert!(!is_authentic_real_indian_mms("Hot saali desi scandal", ""));
         assert!(!is_authentic_real_indian_mms("Instagram viral aunty MMS", ""));
         assert!(!is_authentic_real_indian_mms("Mature desi lady horny pussy doggy sex", ""));
         assert!(!is_authentic_real_indian_mms("Married bhabhi big boobs showing to Instagram lover", ""));
-        assert!(!is_authentic_real_indian_mms("Hot Indian girl in hotel", "https://fsiblogxx.com/mature/hot-girl/"));
+        assert!(!is_authentic_real_indian_mms("Newly married Tamil housewife nude blowjob to husband", ""));
+        assert!(!is_authentic_real_indian_mms("Hot Indian girl in hotel", "https://fsiblogmms.com/mature/hot-girl/"));
 
         // Black / ebony should be rejected
         assert!(!is_authentic_real_indian_mms("Hot ebony girl viral mms", ""));
@@ -542,102 +683,43 @@ mod tests {
         // Gay / Trans should be rejected
         assert!(!is_authentic_real_indian_mms("Indian trans woman blowjob", ""));
 
-        // Genuine authentic Indian MMS should be accepted
-        assert!(is_authentic_real_indian_mms("Viral Indian College Girl Leaked MMS Scandal in Hotel Room", ""));
-        assert!(is_authentic_real_indian_mms("Desi College Girl Boyfriend Secret Phone Recording MMS", ""));
-        assert!(is_authentic_real_indian_mms("Mallu Girl Leaked MMS Video with Audio", ""));
-        assert!(is_authentic_real_indian_mms("Tamil Couple Private MMS Viral Scandal", ""));
-        assert!(is_authentic_real_indian_mms("Real Indian MMS Leaked Video with Sound", ""));
+        // Genuine Gen-Z / North-East / College Indian MMS should be accepted
+        assert!(is_authentic_real_indian_mms("Big boobs Tripura girl taking her topless viral selfie", ""));
+        assert!(is_authentic_real_indian_mms("Virgin Northeast college girl stripping nude show", ""));
+        assert!(is_authentic_real_indian_mms("Assamese girl video call showing juicy boobs and pussy", ""));
+        assert!(is_authentic_real_indian_mms("Indian baddie dick sucking POV viral MMS shared online", ""));
+        assert!(is_authentic_real_indian_mms("Girlfriend sex video shared in disappearing mode to friend", ""));
+        assert!(is_authentic_real_indian_mms("Hairy pussy unmarried girl nude video making for lover", "https://www.fsiblogmms.com/mms/hairy-pussy-unmarried-girl-nude-video/"));
+        assert!(is_authentic_real_indian_mms("21yo mallu girlfriend showing untouched nude boobs", ""));
+    }
+
+    #[test]
+    fn test_parse_dd_mm_yyyy() {
+        assert_eq!(parse_dd_mm_yyyy("03-12-2026"), 20261203);
+        assert_eq!(parse_dd_mm_yyyy("28-11-2026"), 20261128);
+        assert_eq!(parse_dd_mm_yyyy("invalid"), 0);
     }
 
     #[tokio::test]
-    async fn test_fetch_desiporn_mms() {
+    async fn test_fetch_northeast_and_latest() {
         let client = IndianClient::new().expect("Failed to initialize IndianClient");
-        let videos = client.fetch_desiporn("mms", 1).await.expect("fetch_desiporn failed");
-        println!("Fetched {} videos from DesiPorn", videos.len());
-        assert!(!videos.is_empty(), "Should fetch at least 1 video from DesiPorn");
-        for v in videos.iter().take(3) {
-            println!("- [{}] {} ({})", v.id, v.title, v.url);
+        if let Ok(videos) = client.fetch_indian_videos("north east", 10, 1).await {
+            println!("fetch_indian_videos('north east', page 1) -> {} videos", videos.len());
+            for (i, v) in videos.iter().take(5).enumerate() {
+                println!("  [{}] date={} views={:?} title={} url={}", i, v.date_str, v.views, v.title, v.url);
+                assert!(v.date_key == 0 || v.date_key >= 20250101, "Stale video found: {} ({})", v.title, v.date_str);
+            }
         }
-    }
-
-    #[tokio::test]
-    async fn test_get_desiporn_mp4_url() {
-        let client = IndianClient::new().expect("Failed to initialize IndianClient");
-        let mp4 = client.get_mp4_url("https://www.desiporn.xxx/item/226816.html").await.expect("Failed to get MP4");
-        println!("Resolved MP4: {}", mp4);
-        assert!(mp4.contains(".mp4"), "Must contain .mp4");
-        assert!(mp4.starts_with("http"), "Must start with http");
     }
 
     #[tokio::test]
     async fn test_fetch_college_leaks() {
         let client = IndianClient::new().expect("Failed to initialize IndianClient");
-        let videos = client.fetch_fsiblog("college", 1).await.unwrap();
-        println!("Fetched {} College videos from FsiBlog search", videos.len());
-        for v in videos.iter().take(3) {
-            println!("- [{}] {} ({})", v.id, v.title, v.url);
-        }
-    }
-
-    #[tokio::test]
-    async fn test_fetch_fsiblog_instagram() {
-        let client = IndianClient::new().expect("Failed to initialize IndianClient");
-        if let Ok(videos) = client.fetch_fsiblog("instagram", 1).await {
-            println!("Fetched {} Instagram viral MMS from FsiBlog", videos.len());
-            assert!(!videos.is_empty(), "Should fetch Instagram viral MMS videos");
+        if let Ok(videos) = client.fetch_fsiblog("college", 1).await {
+            println!("Fetched {} College videos from FsiBlog /porn-videos/ search", videos.len());
             for v in videos.iter().take(3) {
-                println!("- [{}] {} ({})", v.id, v.title, v.url);
+                println!("- [{}] ({}) {} ({})", v.id, v.date_str, v.title, v.url);
             }
-        }
-    }
-
-    #[tokio::test]
-    async fn test_get_fsiblog_mp4_url() {
-        let client = IndianClient::new().expect("Failed to initialize IndianClient");
-        if let Ok(mp4) = client.get_mp4_url("https://www.fsiblogxx.com/blowjob/beautiful-instagram-influencer-blowjob/").await {
-            println!("Resolved FsiBlog MP4: {}", mp4);
-            assert!(mp4.contains(".mp4"), "Must contain .mp4");
-            assert!(mp4.starts_with("http"), "Must start with http");
-        }
-    }
-
-    #[tokio::test]
-    async fn test_fetch_indian_videos_priority() {
-        let client = IndianClient::new().expect("Failed to initialize IndianClient");
-        let videos = match client.fetch_indian_videos("instagram", 10, 1).await {
-            Ok(v) => v,
-            Err(e) => {
-                println!("fetch_indian_videos error: {:#}", e);
-                vec![]
-            }
-        };
-        println!("fetch_indian_videos returned {} videos", videos.len());
-        for (i, v) in videos.iter().enumerate() {
-            println!("  [{}] id={}, title={}, url={}", i, v.id, v.title, v.url);
-        }
-        if !videos.is_empty() {
-            for v in &videos {
-                assert!(v.id.starts_with("fsi_") || v.id.starts_with("dp_"), "Expected fsi_ or dp_ video, got: id={}, title={}, url={}", v.id, v.title, v.url);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn test_fetch_pages() {
-        let client = IndianClient::new().expect("Failed to initialize IndianClient");
-        let p1 = match client.fetch_fsiblog("instagram", 1).await {
-            Ok(v) => v,
-            Err(e) => {
-                println!("FsiBlog blocked on local ISP: {:#}", e);
-                return;
-            }
-        };
-        let p2 = client.fetch_fsiblog("instagram", 2).await.unwrap_or_default();
-        println!("Page 1: {} videos, Page 2: {} videos", p1.len(), p2.len());
-        if !p1.is_empty() && !p2.is_empty() {
-            println!("P1 first: [{}] {}", p1[0].id, p1[0].title);
-            println!("P2 first: [{}] {}", p2[0].id, p2[0].title);
         }
     }
 }

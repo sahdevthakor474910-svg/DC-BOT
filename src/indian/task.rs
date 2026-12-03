@@ -8,27 +8,15 @@ use tracing::{error, info, warn};
 
 use crate::data::Data;
 use crate::db::queries;
-use super::client::{IndianClient, INDIAN_SEARCHES};
+use super::client::{is_northeast_text, strip_title_emojis, IndianClient, INDIAN_SEARCHES};
 use super::models::IndianVideo;
 
 /// In-memory LRU / FIFO set of recently posted video IDs and titles to guarantee NO duplicate or repetitive posts
 static RECENT_POSTED: LazyLock<RwLock<HashSet<String>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
 
-/// Deterministic Knuth/Fisher-Yates pseudo-random shuffle to avoid repeating items across reboots
-fn pseudo_shuffle<T>(slice: &mut [T], mut seed: u64) {
-    if slice.len() <= 1 {
-        return;
-    }
-    for i in (1..slice.len()).rev() {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        let j = (seed as usize) % (i + 1);
-        slice.swap(i, j);
-    }
-}
-
 /// Single tick exposed for `/admin force-refresh` and `/post`.
-/// Scans across 15 pages and diverse queries starting from dynamic time offset to guarantee unseen videos.
+/// Always checks page 1 first (newest 2026 uploads), stepping through pages 1..=5 only if already posted.
 pub async fn run_once(data: &Data, http: &Arc<serenity::Http>, force: bool) -> Result<usize> {
     let client = IndianClient::new()?;
     let now_secs = std::time::SystemTime::now()
@@ -36,12 +24,11 @@ pub async fn run_once(data: &Data, http: &Arc<serenity::Http>, force: bool) -> R
         .unwrap_or_default()
         .as_secs();
 
-    // Start from a dynamic page based on current time (changes every 15 min, cycling 1..35)
-    let start_page = ((now_secs / 900) % 35 + 1) as u32;
+    let start_query_idx = ((now_secs / 1200) as usize) % INDIAN_SEARCHES.len();
 
-    for page_offset in 0..15 {
-        let page = ((start_page + page_offset - 1) % 35) + 1;
-        for &query in INDIAN_SEARCHES.iter() {
+    for page in 1..=5 {
+        for q_offset in 0..INDIAN_SEARCHES.len() {
+            let query = INDIAN_SEARCHES[(start_query_idx + q_offset) % INDIAN_SEARCHES.len()];
             let videos = match client.fetch_indian_videos(query, 10, page).await {
                 Ok(v) if !v.is_empty() => v,
                 _ => continue,
@@ -49,18 +36,6 @@ pub async fn run_once(data: &Data, http: &Arc<serenity::Http>, force: bool) -> R
             let posted = post_videos(data, http, &client, &videos, force).await?;
             if posted > 0 {
                 return Ok(posted);
-            }
-        }
-    }
-
-    // Ultimate fallback: check top queries on page 1
-    for &query in INDIAN_SEARCHES.iter().take(4) {
-        if let Ok(videos) = client.fetch_indian_videos(query, 10, 1).await {
-            if !videos.is_empty() {
-                let posted = post_videos(data, http, &client, &videos, force).await?;
-                if posted > 0 {
-                    return Ok(posted);
-                }
             }
         }
     }
@@ -100,19 +75,23 @@ pub async fn run(data: Data, http: Arc<serenity::Http>) {
     let mut tick_idx: usize = ((now_secs / 1200) % 100) as usize;
 
     loop {
-        // Try up to 4 queries each tick until videos are successfully posted
-        for offset in 0..4 {
-            let query = INDIAN_SEARCHES[(tick_idx + offset) % INDIAN_SEARCHES.len()];
-            // Smoothly rotate across all pages 1 to 35
-            let page = ((tick_idx + offset) % 35 + 1) as u32;
-
-            match tick_with_query(&data, &http, &client, query, page, false).await {
-                Ok(n) if n > 0 => {
-                    info!("🇮🇳 Posted {} Indian MMS video(s) for query '{}' (page {})", n, query, page);
-                    break;
+        // Always prioritize newest page (1), advancing to 2..=5 only if page 1 items were already seen
+        let mut posted_any = false;
+        for page in 1..=5 {
+            for offset in 0..4 {
+                let query = INDIAN_SEARCHES[(tick_idx + offset) % INDIAN_SEARCHES.len()];
+                match tick_with_query(&data, &http, &client, query, page, false).await {
+                    Ok(n) if n > 0 => {
+                        info!("🇮🇳 Posted {} Indian MMS video(s) for query '{}' (page {})", n, query, page);
+                        posted_any = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => error!("Indian MMS task error for query '{}': {:#}", query, e),
                 }
-                Ok(_) => {}
-                Err(e) => error!("Indian MMS task error for query '{}': {:#}", query, e),
+            }
+            if posted_any {
+                break;
             }
         }
 
@@ -180,10 +159,6 @@ async fn post_videos(
     }
 
     let mut total = 0usize;
-    let now_seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
 
     for cfg in relevant {
         let channel_id_str = cfg.indian_channel_id.as_ref().unwrap();
@@ -197,25 +172,15 @@ async fn post_videos(
         let channel = serenity::ChannelId::new(channel_id_u64);
         let mut posted_this_tick = 0usize;
 
-        // Shuffle candidate videos to prevent repeating the same top videos across reboots
-        let mut candidates = videos.to_vec();
-        pseudo_shuffle(&mut candidates, now_seed ^ channel_id_u64);
-
-        for video in &candidates {
+        // Keep newest-first order (sorted by date_key descending in fetch_indian_videos)
+        for video in videos {
             // Limit to 2 per tick per guild to conserve bandwidth
             if posted_this_tick >= 2 {
                 break;
             }
 
             let item_id = video.id.trim().to_lowercase();
-            let clean_title = video.title.to_lowercase()
-                .replace("📸", "")
-                .replace("🔥", "")
-                .replace("📹", "")
-                .replace("🎓", "")
-                .replace("💑", "")
-                .trim()
-                .to_string();
+            let clean_title = strip_title_emojis(&video.title).to_lowercase();
 
             if !force {
                 // 1. Fast In-Memory Deduplication: check if already posted recently
@@ -236,6 +201,23 @@ async fn post_videos(
                 }
             }
 
+            // Anti-clickbait verification: ensure a real playable MP4 URL exists BEFORE posting
+            let resolved_mp4 = if let Some(mp4) = &video.direct_mp4 {
+                if mp4.starts_with("http") {
+                    mp4.clone()
+                } else {
+                    continue;
+                }
+            } else {
+                match client.get_mp4_url(&video.url).await {
+                    Ok(mp4) if mp4.starts_with("http") && (mp4.contains(".mp4") || mp4.contains(".m3u8")) => mp4,
+                    _ => {
+                        warn!("Skipping unverified/non-video Indian entry: {} ({})", video.title, video.url);
+                        continue;
+                    }
+                }
+            };
+
             let views_str = match &video.views {
                 serde_json::Value::Number(n) => format_views(n.as_u64().unwrap_or(0)),
                 serde_json::Value::String(s) => {
@@ -252,17 +234,26 @@ async fn post_videos(
                 _ => "N/A".to_string(),
             };
 
-            let tag_name = if video.title.contains("🎓") || video.title.to_lowercase().contains("college") {
-                "🎓 College MMS Leak"
-            } else if video.title.contains("💑") || video.title.to_lowercase().contains("girlfriend") {
-                "💑 Girlfriend MMS Leak"
+            let lower_title = video.title.to_lowercase();
+            let tag_name = if video.title.contains("🏔️") || is_northeast_text(&lower_title, &video.url) {
+                "🏔️ North-East MMS"
+            } else if video.title.contains("🎓") || lower_title.contains("college") || lower_title.contains("campus") || lower_title.contains("hostel") {
+                "🎓 College MMS"
+            } else if video.title.contains("📱") || lower_title.contains("baddie") || lower_title.contains("snapchat") || lower_title.contains("chamet") || lower_title.contains("video call") || lower_title.contains("disappearing") || lower_title.contains("instagram") {
+                "📱 Gen-Z / Selfie MMS"
             } else {
-                "🇮🇳 Instagram Viral MMS"
+                "💑 Girlfriend MMS"
+            };
+
+            let date_part = if !video.date_str.is_empty() {
+                format!("📅 {} • ", video.date_str)
+            } else {
+                String::new()
             };
 
             let footer = format!(
-                "{} • ⏱️ {} • 👁️ {}",
-                tag_name, video.duration, views_str
+                "{} • {}👁️ {}",
+                tag_name, date_part, views_str
             );
 
             let play_url = format!(
@@ -283,21 +274,13 @@ async fn post_videos(
                 embed = embed.image(&video.default_thumb);
             }
 
-            // Attempt to download MP4 if small enough (< 8MB) to send as native Discord video attachment
-            let maybe_bytes = if let Some(mp4_url) = &video.direct_mp4 {
-                match client.download_bytes(mp4_url).await {
-                    Ok(b) if b.len() <= 8 * 1024 * 1024 => Some(b),
-                    _ => None,
-                }
-            } else if let Ok(mp4_url) = client.get_mp4_url(&video.url).await {
-                if !mp4_url.contains(".m3u8") && mp4_url.starts_with("http") {
-                    match client.download_bytes(&mp4_url).await {
-                        Ok(b) if b.len() <= 8 * 1024 * 1024 => Some(b),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
+            // Attempt to download MP4 ONLY if Content-Length <= 8MB (saves Render bandwidth!)
+            let maybe_bytes = if !resolved_mp4.contains(".m3u8") {
+                client
+                    .download_bytes_under_limit(&resolved_mp4, 8 * 1024 * 1024)
+                    .await
+                    .ok()
+                    .flatten()
             } else {
                 None
             };

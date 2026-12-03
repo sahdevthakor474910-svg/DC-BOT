@@ -27,4 +27,10 @@ pub struct IndianVideo {
     pub url: String,
     #[serde(default)]
     pub direct_mp4: Option<String>,
+    /// Upload date formatted as DD-MM-YYYY (if available)
+    #[serde(default)]
+    pub date_str: String,
+    /// Sortable numeric date YYYYMMDD (e.g. 20261203)
+    #[serde(default)]
+    pub date_key: u32,
 }
