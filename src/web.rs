@@ -58,26 +58,17 @@ pub async fn play_handler(
     } else {
         match query.source.as_str() {
             "indian" => {
-                let mut stream = if raw_url.contains("fsiblog") || raw_url.starts_with("fsi_") {
-                    let full_url = if raw_url.starts_with("http") {
-                        raw_url.clone()
-                    } else {
-                        let slug = raw_url.trim_start_matches("fsi_");
-                        format!("https://www.fsiblogmms.com/mms/{}/", slug)
-                    };
+                let mut stream = if raw_url.contains("fsiblog")
+                    || raw_url.starts_with("fsi_")
+                    || raw_url.contains("kamababa29.com")
+                    || raw_url.contains("kamababa.cam")
+                    || raw_url.starts_with("kb29_")
+                    || raw_url.starts_with("kb_")
+                    || raw_url.contains("desiporn.xxx")
+                    || raw_url.starts_with("dp_")
+                {
                     match crate::indian::client::IndianClient::new() {
-                        Ok(client) => client.get_mp4_url(&full_url).await.unwrap_or_default(),
-                        Err(_) => String::new(),
-                    }
-                } else if raw_url.contains("desiporn.xxx") || raw_url.starts_with("dp_") {
-                    let full_url = if raw_url.starts_with("http") {
-                        raw_url.clone()
-                    } else {
-                        let id = raw_url.trim_start_matches("dp_");
-                        format!("https://www.desiporn.xxx/item/{}.html", id)
-                    };
-                    match crate::indian::client::IndianClient::new() {
-                        Ok(client) => client.get_mp4_url(&full_url).await.unwrap_or_default(),
+                        Ok(client) => client.get_mp4_url(&raw_url).await.unwrap_or_default(),
                         Err(_) => String::new(),
                     }
                 } else {
@@ -737,7 +728,12 @@ pub fn get_embed_url(source: &str, raw_url: &str) -> String {
             }
         }
         "indian" => {
-            if raw_url.contains("fsiblog") || raw_url.starts_with("fsi_") {
+            if raw_url.contains("fsiblog")
+                || raw_url.starts_with("fsi_")
+                || raw_url.contains("kamababa")
+                || raw_url.starts_with("kb29_")
+                || raw_url.starts_with("kb_")
+            {
                 String::new()
             } else if let Some(id) = extract_desiporn_id(raw_url) {
                 format!("https://www.desiporn.xxx/item/{}.html", id)

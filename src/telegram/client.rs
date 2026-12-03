@@ -50,9 +50,9 @@ impl TelegramClient {
         })
     }
 
-    /// Post a video to the configured Telegram channel.
-    /// Prioritizes zero-Render-bandwidth URL / Cloudflare Worker delivery, falls back to
-    /// multipart upload for small preloaded clips, and finally thumbnail + Web Player button.
+    /// Post a playable video to the configured Telegram channel.
+    /// Prioritizes zero-Render-bandwidth URL / Cloudflare Worker delivery, then multipart
+    /// video upload / optional Render stream. Never falls back to photo-only posts.
     pub async fn post_item(&self, item: &TelegramPostItem<'_>) -> Result<()> {
         let caption = build_caption(item);
 
@@ -82,7 +82,7 @@ impl TelegramClient {
             }
         }
 
-        // 2. If small clip bytes are already in memory (<= 8 MB), upload multipart directly
+        // 2. If clip bytes are in memory (<= 49 MB Telegram Bot API limit), upload multipart video directly
         if let Some(bytes) = item.preloaded_bytes {
             if !bytes.is_empty() && bytes.len() <= 49 * 1024 * 1024 {
                 let filename = format!("{}.mp4", sanitize_filename(item.id));
@@ -123,18 +123,10 @@ impl TelegramClient {
             }
         }
 
-        // 4. Fallback: send high-res thumbnail photo with Watch Stream inline button
-        if !item.thumb_url.is_empty() {
-            if let Ok(()) = self.send_photo(item.thumb_url, &caption, item.play_url).await {
-                info!("📱 Telegram: posted preview + stream link for {}", item.id);
-                return Ok(());
-            }
-        }
-
-        // 5. Final fallback: text message with Watch Stream inline button
-        self.send_message(&caption, item.play_url).await?;
-        info!("📱 Telegram: posted message + stream link for {}", item.id);
-        Ok(())
+        anyhow::bail!(
+            "Could not deliver playable video for {} (photo-only fallback disabled)",
+            item.id
+        )
     }
 
     async fn send_video_by_url(&self, video_url: &str, caption: &str, play_url: &str) -> Result<()> {
@@ -177,6 +169,7 @@ impl TelegramClient {
         check_telegram_response(resp).await
     }
 
+    #[allow(dead_code)]
     async fn send_photo(&self, photo_url: &str, caption: &str, play_url: &str) -> Result<()> {
         let endpoint = format!("https://api.telegram.org/bot{}/sendPhoto", self.bot_token);
         let payload = json!({
@@ -191,6 +184,7 @@ impl TelegramClient {
         check_telegram_response(resp).await
     }
 
+    #[allow(dead_code)]
     async fn send_message(&self, text: &str, play_url: &str) -> Result<()> {
         let endpoint = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
         let payload = json!({

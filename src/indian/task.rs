@@ -373,13 +373,15 @@ async fn post_to_telegram(
 
         let (tag_name, views_str, play_url) = build_video_metadata(data, video);
 
-        // Only pre-download <= 8MB bytes when no Cloudflare Worker proxy / Render stream is set
-        let preloaded = if data.config.telegram_media_proxy_url.is_empty()
-            && !data.config.telegram_use_render_stream
-            && !resolved_mp4.contains(".m3u8")
-        {
+        // Prefer zero-Render-bandwidth URL delivery when using proxy, Render stream, or open-CDN sites (kamababa29/kamababa.cam).
+        // For Referer-locked FsiBlog URLs without a proxy, preload up to 25 MB so Telegram gets a real video instead of a photo.
+        let can_try_url_first = !resolved_mp4.contains("fsiblog")
+            || !data.config.telegram_media_proxy_url.is_empty()
+            || data.config.telegram_use_render_stream;
+
+        let mut preloaded = if !can_try_url_first && !resolved_mp4.contains(".m3u8") {
             client
-                .download_bytes_under_limit(&resolved_mp4, 8 * 1024 * 1024)
+                .download_bytes_under_limit(&resolved_mp4, 25 * 1024 * 1024)
                 .await
                 .ok()
                 .flatten()
@@ -387,19 +389,44 @@ async fn post_to_telegram(
             None
         };
 
-        let tg_item = TelegramPostItem {
-            id: &video.id,
-            title: &video.title,
-            tag: tag_name,
-            date_str: &video.date_str,
-            views_str: &views_str,
-            thumb_url: &video.default_thumb,
-            mp4_url: &resolved_mp4,
-            play_url: &play_url,
-            preloaded_bytes: preloaded.as_deref(),
+        let mut send_res = {
+            let tg_item = TelegramPostItem {
+                id: &video.id,
+                title: &video.title,
+                tag: tag_name,
+                date_str: &video.date_str,
+                views_str: &views_str,
+                thumb_url: &video.default_thumb,
+                mp4_url: &resolved_mp4,
+                play_url: &play_url,
+                preloaded_bytes: preloaded.as_deref(),
+            };
+            tg_client.post_item(&tg_item).await
         };
 
-        match tg_client.post_item(&tg_item).await {
+        // If URL delivery failed (e.g., > 20 MB URL download rejected by Telegram), fallback to <= 45 MB multipart upload
+        if send_res.is_err() && preloaded.is_none() && !resolved_mp4.contains(".m3u8") {
+            if let Ok(Some(bytes)) = client
+                .download_bytes_under_limit(&resolved_mp4, 45 * 1024 * 1024)
+                .await
+            {
+                preloaded = Some(bytes);
+                let tg_item = TelegramPostItem {
+                    id: &video.id,
+                    title: &video.title,
+                    tag: tag_name,
+                    date_str: &video.date_str,
+                    views_str: &views_str,
+                    thumb_url: &video.default_thumb,
+                    mp4_url: &resolved_mp4,
+                    play_url: &play_url,
+                    preloaded_bytes: preloaded.as_deref(),
+                };
+                send_res = tg_client.post_item(&tg_item).await;
+            }
+        }
+
+        match send_res {
             Ok(()) => {
                 if let Ok(mut recent) = RECENT_TELEGRAM_POSTED.write() {
                     if recent.len() > 10_000 {
@@ -431,7 +458,10 @@ async fn post_to_telegram(
                 posted_tg += 1;
             }
             Err(e) => {
-                error!("Failed to post video {} to Telegram: {:#}", video.id, e);
+                error!("Failed to post playable video {} to Telegram: {:#}", video.id, e);
+                if let Ok(mut recent) = RECENT_TELEGRAM_POSTED.write() {
+                    recent.insert(item_id);
+                }
             }
         }
     }
@@ -541,26 +571,40 @@ async fn hydrate_channel_seen_history(
                         .and_then(|s| s.split('&').next())
                     {
                         if let Ok(orig_url) = crate::web::decode_hex(hex_part) {
-                            let fsi_slug = if orig_url.contains("fsiblog") {
-                                orig_url
-                                    .trim_end_matches('/')
-                                    .rsplit('/')
-                                    .next()
-                                    .filter(|s| !s.is_empty())
-                                    .map(|s| s.to_string())
+                            let url_slug = orig_url
+                                .trim_end_matches('/')
+                                .rsplit('/')
+                                .next()
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_string());
+
+                            if orig_url.contains("kamababa29.com") {
+                                if let Some(slug) = url_slug {
+                                    let kb_id = format!("kb29_{}", slug);
+                                    record_hydrated_id(data, guild_id, ch_id, &kb_id).await;
+                                }
+                            } else if orig_url.contains("kamababa.cam") {
+                                if let Some(slug) = url_slug {
+                                    let kb_id = format!("kb_{}", slug);
+                                    record_hydrated_id(data, guild_id, ch_id, &kb_id).await;
+                                }
                             } else {
-                                crate::web::extract_fsiblog_id(&orig_url)
-                            };
-                            if let Some(slug) = fsi_slug {
-                                let fsi_id = if slug.starts_with("fsi_") {
-                                    slug
+                                let fsi_slug = if orig_url.contains("fsiblog") {
+                                    url_slug
                                 } else {
-                                    format!("fsi_{}", slug)
+                                    crate::web::extract_fsiblog_id(&orig_url)
                                 };
-                                record_hydrated_id(data, guild_id, ch_id, &fsi_id).await;
-                            } else if let Some(dp_id) = crate::web::extract_desiporn_id(&orig_url) {
-                                let full = format!("dp_{}", dp_id);
-                                record_hydrated_id(data, guild_id, ch_id, &full).await;
+                                if let Some(slug) = fsi_slug {
+                                    let fsi_id = if slug.starts_with("fsi_") {
+                                        slug
+                                    } else {
+                                        format!("fsi_{}", slug)
+                                    };
+                                    record_hydrated_id(data, guild_id, ch_id, &fsi_id).await;
+                                } else if let Some(dp_id) = crate::web::extract_desiporn_id(&orig_url) {
+                                    let full = format!("dp_{}", dp_id);
+                                    record_hydrated_id(data, guild_id, ch_id, &full).await;
+                                }
                             }
                         }
                     }

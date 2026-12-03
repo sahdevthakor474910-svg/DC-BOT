@@ -81,49 +81,58 @@ impl IndianClient {
         }
     }
 
-    /// Fetch latest, authentic Gen-Z / North-East / College Indian videos from FsiBlog `/porn-videos/`.
+    /// Fetch latest, authentic Gen-Z / North-East / 18+ Teen / College Indian videos across FsiBlog, Kamababa29, and Kamababa.
     pub async fn fetch_indian_videos(&self, query: &str, _count: u32, page: u32) -> Result<Vec<IndianVideo>> {
-        let mut all: Vec<IndianVideo> = Vec::new();
         let page_num = std::cmp::max(1, page);
         let search_page = (page_num - 1) % 2 + 1;
         let clean_q = if query.trim().is_empty() { "latest" } else { query.trim() };
 
-        // 1. Fetch query-specific feed first so every rotated query produces distinct videos!
-        if clean_q.eq_ignore_ascii_case("latest") {
-            let latest_page = (page_num - 1) % 8 + 1;
-            if let Ok(latest_vids) = self.fetch_fsiblog_latest(latest_page).await {
-                all.extend(latest_vids);
-            }
-        } else if clean_q.eq_ignore_ascii_case("hardcore")
-            || clean_q.eq_ignore_ascii_case("doggy-style")
-            || clean_q.eq_ignore_ascii_case("blowjob")
-            || clean_q.eq_ignore_ascii_case("couple")
-            || clean_q.eq_ignore_ascii_case("teen")
-        {
-            let cat_page = (page_num - 1) % 8 + 1;
-            if let Ok(cat_vids) = self.fetch_fsiblog_category(clean_q, cat_page).await {
-                all.extend(cat_vids);
-            }
-            if clean_q.eq_ignore_ascii_case("teen") {
-                if let Ok(next_cat) = self.fetch_fsiblog_category("teen", cat_page + 1).await {
-                    all.extend(next_cat);
+        let fetch_fsiblog_fut = async {
+            let mut v: Vec<IndianVideo> = Vec::new();
+            if clean_q.eq_ignore_ascii_case("latest") {
+                let latest_page = (page_num - 1) % 8 + 1;
+                if let Ok(latest_vids) = self.fetch_fsiblog_latest(latest_page).await {
+                    v.extend(latest_vids);
                 }
+            } else if clean_q.eq_ignore_ascii_case("hardcore")
+                || clean_q.eq_ignore_ascii_case("doggy-style")
+                || clean_q.eq_ignore_ascii_case("blowjob")
+                || clean_q.eq_ignore_ascii_case("couple")
+                || clean_q.eq_ignore_ascii_case("teen")
+            {
+                let cat_page = (page_num - 1) % 8 + 1;
+                if let Ok(cat_vids) = self.fetch_fsiblog_category(clean_q, cat_page).await {
+                    v.extend(cat_vids);
+                }
+                if clean_q.eq_ignore_ascii_case("teen") {
+                    if let Ok(next_cat) = self.fetch_fsiblog_category("teen", cat_page + 1).await {
+                        v.extend(next_cat);
+                    }
+                }
+            } else if clean_q.eq_ignore_ascii_case("college") || clean_q.eq_ignore_ascii_case("college mms") {
+                let college_page = (page_num - 1) % 5 + 1;
+                if let Ok(cat_college) = self.fetch_fsiblog_category_college(college_page).await {
+                    v.extend(cat_college);
+                }
+                if let Ok(fsi_videos) = self.fetch_fsiblog(clean_q, search_page).await {
+                    v.extend(fsi_videos);
+                }
+            } else if let Ok(fsi_videos) = self.fetch_fsiblog(clean_q, search_page).await {
+                v.extend(fsi_videos);
             }
-        } else if clean_q.eq_ignore_ascii_case("college") || clean_q.eq_ignore_ascii_case("college mms") {
-            let college_page = (page_num - 1) % 5 + 1;
-            if let Ok(cat_college) = self.fetch_fsiblog_category_college(college_page).await {
-                all.extend(cat_college);
-            }
-            if let Ok(fsi_videos) = self.fetch_fsiblog(clean_q, search_page).await {
-                all.extend(fsi_videos);
-            }
-        } else {
-            if let Ok(fsi_videos) = self.fetch_fsiblog(clean_q, search_page).await {
-                all.extend(fsi_videos);
-            }
-        }
+            v
+        };
 
-        // Filter query-specific results first so every rotated query keeps its own top matches upfront
+        let (fsi_res, kb29_res, kb_res) = tokio::join!(
+            fetch_fsiblog_fut,
+            self.fetch_kamababa29(clean_q, page_num),
+            self.fetch_kamababa_cam(clean_q, page_num),
+        );
+
+        let kb29_vids = kb29_res.unwrap_or_default();
+        let kb_vids = kb_res.unwrap_or_default();
+
+        // Filter query-specific results per source so we can interleave multi-site results cleanly
         let mut seen_ids = std::collections::HashSet::new();
         let mut seen_titles = std::collections::HashSet::new();
         let mut filter_unique_sorted = |items: Vec<IndianVideo>| -> Vec<IndianVideo> {
@@ -141,24 +150,41 @@ impl IndianClient {
             out
         };
 
-        let mut filtered = filter_unique_sorted(all);
+        let fsi_clean = filter_unique_sorted(fsi_res);
+        let kb29_clean = filter_unique_sorted(kb29_vids);
+        let kb_clean = filter_unique_sorted(kb_vids);
+
+        // Interleave across FsiBlog, Kamababa29, and Kamababa so each tick mixes top Indian MMS portals
+        let mut filtered: Vec<IndianVideo> = Vec::new();
+        let max_len = fsi_clean.len().max(kb29_clean.len()).max(kb_clean.len());
+        for i in 0..max_len {
+            if let Some(v) = fsi_clean.get(i) {
+                filtered.push(v.clone());
+            }
+            if let Some(v) = kb29_clean.get(i) {
+                filtered.push(v.clone());
+            }
+            if let Some(v) = kb_clean.get(i) {
+                filtered.push(v.clone());
+            }
+        }
 
         // 2. Append supplemental matches AFTER query-specific results only if query had < 4 matches
         if filtered.len() < 4 {
             let cat_page = (page_num - 1) % 8 + 1;
+            let (teen_r, hc_r, doggy_r, latest_r, kb29_mms_r) = tokio::join!(
+                self.fetch_fsiblog_category("teen", cat_page),
+                self.fetch_fsiblog_category("hardcore", cat_page),
+                self.fetch_fsiblog_category("doggy-style", cat_page),
+                self.fetch_fsiblog_latest(cat_page),
+                self.fetch_kamababa29("latest", cat_page),
+            );
             let mut supplemental: Vec<IndianVideo> = Vec::new();
-            if let Ok(teen_vids) = self.fetch_fsiblog_category("teen", cat_page).await {
-                supplemental.extend(teen_vids);
-            }
-            if let Ok(hc_vids) = self.fetch_fsiblog_category("hardcore", cat_page).await {
-                supplemental.extend(hc_vids);
-            }
-            if let Ok(doggy_vids) = self.fetch_fsiblog_category("doggy-style", cat_page).await {
-                supplemental.extend(doggy_vids);
-            }
-            if let Ok(latest_vids) = self.fetch_fsiblog_latest(cat_page).await {
-                supplemental.extend(latest_vids);
-            }
+            if let Ok(v) = teen_r { supplemental.extend(v); }
+            if let Ok(v) = hc_r { supplemental.extend(v); }
+            if let Ok(v) = doggy_r { supplemental.extend(v); }
+            if let Ok(v) = latest_r { supplemental.extend(v); }
+            if let Ok(v) = kb29_mms_r { supplemental.extend(v); }
             filtered.extend(filter_unique_sorted(supplemental));
         }
 
@@ -447,6 +473,208 @@ impl IndianClient {
         self.fetch_fsiblog_category_college(page).await
     }
 
+    /// Scrape HD/4K Indian MMS videos from Kamababa29 (`kamababa29.com`).
+    pub async fn fetch_kamababa29(&self, query: &str, page: u32) -> Result<Vec<IndianVideo>> {
+        let p = std::cmp::max(1, page);
+        let q = query.trim().to_lowercase();
+        let url = if q == "latest" || q == "couple" || q == "baddie" {
+            if p == 1 {
+                "https://kamababa29.com/category/desi-mms/".to_string()
+            } else {
+                format!("https://kamababa29.com/category/desi-mms/page/{}/", p)
+            }
+        } else if q == "hardcore" {
+            if p == 1 {
+                "https://kamababa29.com/category/xxx-mms/".to_string()
+            } else {
+                format!("https://kamababa29.com/category/xxx-mms/page/{}/", p)
+            }
+        } else if q == "doggy-style" {
+            if p == 1 {
+                "https://kamababa29.com/category/doggy-style/".to_string()
+            } else {
+                format!("https://kamababa29.com/category/doggy-style/page/{}/", p)
+            }
+        } else if q == "blowjob" {
+            if p == 1 {
+                "https://kamababa29.com/category/blowjob-porn/".to_string()
+            } else {
+                format!("https://kamababa29.com/category/blowjob-porn/page/{}/", p)
+            }
+        } else if q == "assamese" || q == "north east" || q == "northeast" {
+            if p == 1 {
+                "https://kamababa29.com/category/assamese/".to_string()
+            } else {
+                format!("https://kamababa29.com/category/assamese/page/{}/", p)
+            }
+        } else {
+            let encoded = q.replace(' ', "+");
+            let sp = (p - 1) % 3 + 1;
+            if sp == 1 {
+                format!("https://kamababa29.com/?s={}", encoded)
+            } else {
+                format!("https://kamababa29.com/page/{}/?s={}", sp, encoded)
+            }
+        };
+
+        let resp = self
+            .http
+            .get(&url)
+            .header("Referer", "https://kamababa29.com/")
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Ok(Vec::new());
+        }
+        let html = resp.text().await?;
+        self.parse_kamababa_articles(&html, "kb29_", true)
+    }
+
+    /// Scrape Indian MMS videos from Kamababa (`kamababa.cam`).
+    pub async fn fetch_kamababa_cam(&self, query: &str, page: u32) -> Result<Vec<IndianVideo>> {
+        let p = std::cmp::max(1, page);
+        let q = query.trim().to_lowercase();
+        let url = if q == "hardcore" || q == "doggy-style" || q == "blowjob" {
+            if p == 1 {
+                "https://kamababa.cam/category/hardcore/".to_string()
+            } else {
+                format!("https://kamababa.cam/category/hardcore/page/{}/", p)
+            }
+        } else if q == "nepali" {
+            if p == 1 {
+                "https://kamababa.cam/category/nepali-girl/".to_string()
+            } else {
+                format!("https://kamababa.cam/category/nepali-girl/page/{}/", p)
+            }
+        } else if q == "latest" || q == "couple" {
+            if p == 1 {
+                "https://kamababa.cam/category/desi/".to_string()
+            } else {
+                format!("https://kamababa.cam/category/desi/page/{}/", p)
+            }
+        } else {
+            let encoded = q.replace(' ', "+");
+            let sp = (p - 1) % 2 + 1;
+            if sp == 1 {
+                format!("https://kamababa.cam/?s={}", encoded)
+            } else {
+                format!("https://kamababa.cam/page/{}/?s={}", sp, encoded)
+            }
+        };
+
+        let resp = self
+            .http
+            .get(&url)
+            .header("Referer", "https://kamababa.cam/")
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Ok(Vec::new());
+        }
+        let html = resp.text().await?;
+        self.parse_kamababa_articles(&html, "kb_", false)
+    }
+
+    fn parse_kamababa_articles(
+        &self,
+        html: &str,
+        id_prefix: &str,
+        include_category_classes: bool,
+    ) -> Result<Vec<IndianVideo>> {
+        let mut videos = Vec::new();
+        let article_re = regex::Regex::new(r#"<article([^>]*)>([\s\S]*?)</article>"#)?;
+        let link_re = regex::Regex::new(r#"<a[^>]+href="(https?://[^"]+)"[^>]*title="([^"]+)""#)?;
+        let main_thumb_re = regex::Regex::new(r#"data-main-thumb="([^"]+)""#)?;
+        let data_src_re = regex::Regex::new(r#"data-src="(https?://[^"]+)""#)?;
+        let src_re = regex::Regex::new(r#"<img[^>]+src="(https?://[^"]+)""#)?;
+        let dur_re = regex::Regex::new(r#"<span[^>]*class="duration"[^>]*>\s*([^<]+?)\s*</span>"#)?;
+        let class_re = regex::Regex::new(r#"class="([^"]+)""#)?;
+
+        for cap in article_re.captures_iter(html) {
+            let attrs = &cap[1];
+            let body = &cap[2];
+
+            // When category classes are clean (kamababa29), reject non-target WP categories upfront
+            if include_category_classes {
+                if let Some(c_cap) = class_re.captures(attrs) {
+                    let cls = c_cap[1].to_lowercase();
+                    if cls.contains("category-aunty")
+                        || cls.contains("category-bangla-sex")
+                        || cls.contains("category-dehati-sex")
+                        || cls.contains("category-desi-bhabhi")
+                        || cls.contains("category-indonesian-sex")
+                        || cls.contains("category-pakistan-porn")
+                    {
+                        continue;
+                    }
+                }
+            }
+
+            let Some(l_cap) = link_re.captures(body) else {
+                continue;
+            };
+            let post_url = l_cap[1].trim().to_string();
+            if post_url.contains("/category/") || post_url.contains("/tag/") {
+                continue;
+            }
+            let raw_title = decode_html_entities(l_cap[2].trim());
+            if raw_title.is_empty() {
+                continue;
+            }
+
+            let thumb = main_thumb_re
+                .captures(attrs)
+                .map(|c| c[1].trim().to_string())
+                .or_else(|| data_src_re.captures(body).map(|c| c[1].trim().to_string()))
+                .or_else(|| src_re.captures(body).map(|c| c[1].trim().to_string()))
+                .unwrap_or_default();
+
+            let duration = dur_re
+                .captures(body)
+                .map(|c| c[1].trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Full Video".to_string());
+
+            let slug = post_url
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or("video")
+                .trim();
+            if slug.is_empty() {
+                continue;
+            }
+
+            let id = format!("{}{}", id_prefix, slug);
+            let lower = raw_title.to_lowercase();
+            let title = if is_northeast_text(&lower, &post_url) {
+                format!("🏔️ {}", raw_title)
+            } else if lower.contains("college") || lower.contains("campus") || lower.contains("hostel") {
+                format!("🎓 {}", raw_title)
+            } else if lower.contains("baddie") || lower.contains("snapchat") || lower.contains("video call") || lower.contains("instagram") {
+                format!("📱 {}", raw_title)
+            } else if lower.contains("girlfriend") || lower.contains(" gf ") {
+                format!("💑 {}", raw_title)
+            } else {
+                raw_title
+            };
+
+            videos.push(IndianVideo {
+                id,
+                title,
+                duration,
+                views: serde_json::Value::String("HD MMS".to_string()),
+                default_thumb: thumb,
+                url: post_url,
+                direct_mp4: None,
+                date_str: String::new(),
+                date_key: 0,
+            });
+        }
+
+        Ok(videos)
+    }
+
     /// Resolve playable direct MP4 for an Indian video.
     pub async fn get_mp4_url(&self, video_url_or_id: &str) -> Result<String> {
         let full_url = if video_url_or_id.starts_with("http") {
@@ -454,6 +682,12 @@ impl IndianClient {
         } else if video_url_or_id.starts_with("dp_") {
             let id = video_url_or_id.trim_start_matches("dp_");
             format!("https://www.desiporn.xxx/item/{}.html", id)
+        } else if video_url_or_id.starts_with("kb29_") {
+            let slug = video_url_or_id.trim_start_matches("kb29_");
+            format!("https://kamababa29.com/{}/", slug)
+        } else if video_url_or_id.starts_with("kb_") {
+            let slug = video_url_or_id.trim_start_matches("kb_");
+            format!("https://kamababa.cam/{}/", slug)
         } else if video_url_or_id.starts_with("fsi_") {
             let slug = video_url_or_id.trim_start_matches("fsi_");
             format!("https://www.fsiblogmms.com/mms/{}/", slug)
@@ -491,6 +725,34 @@ impl IndianClient {
                 }
             }
 
+            let generic_mp4 = regex::Regex::new(r#"https?://[^"'\s<>\\]+\.mp4(?:\?[^"'\s<>\\]*)?"#)?;
+            if let Some(m) = generic_mp4.find(&clean_html) {
+                return Ok(m.as_str().to_string());
+            }
+        } else if full_url.contains("kamababa29.com") || full_url.contains("kamababa.cam") {
+            let referer = if full_url.contains("kamababa29.com") {
+                "https://kamababa29.com/"
+            } else {
+                "https://kamababa.cam/"
+            };
+            let html = self
+                .http
+                .get(&full_url)
+                .header("Referer", referer)
+                .send()
+                .await?
+                .error_for_status()?
+                .text()
+                .await?;
+
+            let clean_html = html.replace(r"\/", "/");
+            let source_re = regex::Regex::new(r#"<source[^>]+src=["']([^"']+\.mp4[^"']*)["']"#)?;
+            if let Some(cap) = source_re.captures(&clean_html) {
+                let u = cap[1].trim();
+                if !u.is_empty() {
+                    return Ok(u.to_string());
+                }
+            }
             let generic_mp4 = regex::Regex::new(r#"https?://[^"'\s<>\\]+\.mp4(?:\?[^"'\s<>\\]*)?"#)?;
             if let Some(m) = generic_mp4.find(&clean_html) {
                 return Ok(m.as_str().to_string());
@@ -682,12 +944,13 @@ pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
         return false;
     }
 
-    // 2f. Solo / self-touching / striptease / bath-only blacklist (no solo rubbing or tease clips):
+    // 2f. Solo / self-touching / striptease / bath-only / accidental-slip blacklist:
     const SOLO_TEASE_BLACKLIST: &[&str] = &[
         "fingering", "rubbing", "masturbating", "masturbation", "selfie",
         "dildo", "dildoing", "solo", "striptease", "stripping", "bathing",
         "bath video", "shower", "nude dance", "on her own", "by herself",
         "pressing", "squeezing", "undressing", "topless", "braless",
+        "boob slip", "boobslip", "nip slip", "accidental", "cam show", "camshow",
     ];
 
     if SOLO_TEASE_BLACKLIST.iter().any(|&w| combined.contains(w)) {
@@ -712,6 +975,7 @@ pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
         "chachi", "sasur", "bahu", "jija", "mature", "old lady", "old woman",
         "granny", "milf", "cougar", "housewife", "married", "lady", "ladies",
         "stepmom", "stepmother", "step", "family", "husband", "wife",
+        "momson", "mom-son", "mom and son", "mother", "father",
         "padosan", "uncle", "lactating", "sister", "brother", "cousin",
         "teacher", "professor", "chubby",
     ];
@@ -742,7 +1006,7 @@ pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
         return false;
     }
 
-    // 7. Non-Indian / Western model blacklist:
+    // 7. Non-Indian / Western / South-East Asian regional blacklist:
     const WESTERN_BLACKLIST: &[&str] = &[
         "native american", "indiana", "indianapolis", "apache", "navajo",
         "cherokee", "feather", "swiss resort", "karlee grey", "alex chance",
@@ -750,6 +1014,8 @@ pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
         "riley reid", "mia malkova", "eva elfie", "angela white",
         "dani daniels", "brandi love", "abbie anderson", "lexi lore",
         "hazel moore", "lacey leveah", "lacey jayne", "penelope kay",
+        "indonesian", "japanese", "korean", "chinese", "filipina", "pinay",
+        "thai ", "malaysian", "russian", "latina",
     ];
 
     if WESTERN_BLACKLIST.iter().any(|&w| combined.contains(w)) {
@@ -780,17 +1046,23 @@ pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
 
     // 9. Partner action or live video call requirement: MUST be couple/intercourse/oral action OR live video call (solo rubbing/fingering still rejected above)
     const PARTNER_ACTION_IDENTIFIERS: &[&str] = &[
-        "fuck", "fucking", "fucked", "sex", "blowjob", "sucking", "riding",
-        "rides", "doggy", "missionary", "cowgirl", "hardcore", "creampie",
+        "fuck", "fucking", "fucked", "blowjob", "sucking", "riding",
+        "doggy", "missionary", "cowgirl", "hardcore", "creampie",
         "facial", "cumshot", "deepthroat", "threesome", "chudai", "choda",
         "backshot", "rimjob",
     ];
+    const PARTNER_EXACT_WORDS: &[&str] = &["sex", "rides"];
     const VIDEO_CALL_IDENTIFIERS: &[&str] = &[
         "video call", "videocall", "video-call", "on call", "live call",
         "chamet", "whatsapp",
     ];
 
-    PARTNER_ACTION_IDENTIFIERS.iter().any(|&word| combined.contains(word))
+    let has_exact_partner_word = combined
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| PARTNER_EXACT_WORDS.contains(&tok));
+
+    has_exact_partner_word
+        || PARTNER_ACTION_IDENTIFIERS.iter().any(|&word| combined.contains(word))
         || VIDEO_CALL_IDENTIFIERS.iter().any(|&word| combined.contains(word))
 }
 
@@ -866,6 +1138,10 @@ mod tests {
         assert!(!is_authentic_real_indian_mms("Kolkata college girl doggy sex MMS", ""));
         assert!(!is_authentic_real_indian_mms("Hot girl hard sex", "https://www.fsiblogmms.com/bangla-sex-video/hot-girl/"));
 
+        // Non-Indian regional clips should be rejected
+        assert!(!is_authentic_real_indian_mms("Indonesian teen girl leaked video", ""));
+        assert!(!is_authentic_real_indian_mms("Hot girl hard sex", "https://kamababa29.com/indonesian-sex/hot-girl/"));
+
         // 18+ / 19yo teen clips should be accepted while <18 / school remains strictly rejected
         assert!(is_authentic_real_indian_mms("19yo Indian teen nude fucking with moans", ""));
         assert!(is_authentic_real_indian_mms("Small boobs 19yo teen college sex viral girlfriend", ""));
@@ -880,6 +1156,8 @@ mod tests {
         assert!(!is_authentic_real_indian_mms("Virgin Northeast college girl stripping nude show", ""));
         assert!(!is_authentic_real_indian_mms("Viral nude bath video of horny Indian college girlfriend", ""));
         assert!(!is_authentic_real_indian_mms("Posh Indian girl fingering pussy in nude viral MMS", ""));
+        assert!(!is_authentic_real_indian_mms("Anupama Swathi private cam show with accidental boob slip", ""));
+        assert!(!is_authentic_real_indian_mms("Sexy Indian Girl shows her pussy, asshole, and Boobs", ""));
 
         // Genuine Gen-Z / North-East / College couple sex MMS should be accepted
         assert!(is_authentic_real_indian_mms("Young Indian baddie in doggy sex position video update", ""));
@@ -904,6 +1182,30 @@ mod tests {
             normalize_title_key("💑 Indian horny girlfriend fucking!"),
             normalize_title_key("🔥 Indian Horny Girlfriend Fucking...")
         );
+    }
+
+    #[tokio::test]
+    async fn test_fetch_kamababa_portals() {
+        let client = IndianClient::new().expect("Failed to initialize IndianClient");
+        if let Ok(kb29) = client.fetch_kamababa29("latest", 1).await {
+            println!("fetch_kamababa29('latest', 1) -> {} items", kb29.len());
+            assert!(!kb29.is_empty(), "Expected kamababa29 videos");
+            if let Some(first) = kb29.first() {
+                let mp4 = client.get_mp4_url(&first.url).await.expect("kamababa29 get_mp4_url failed");
+                println!("  kb29[0]: {} -> {}", first.title, mp4);
+                assert!(mp4.contains(".mp4"));
+                assert!(client.check_mp4_quality(&mp4).await.unwrap_or(false));
+            }
+        }
+        if let Ok(kb) = client.fetch_kamababa_cam("latest", 1).await {
+            println!("fetch_kamababa_cam('latest', 1) -> {} items", kb.len());
+            assert!(!kb.is_empty(), "Expected kamababa.cam videos");
+            if let Some(first) = kb.first() {
+                let mp4 = client.get_mp4_url(&first.url).await.expect("kamababa.cam get_mp4_url failed");
+                println!("  kb[0]: {} -> {}", first.title, mp4);
+                assert!(mp4.contains(".mp4"));
+            }
+        }
     }
 
     #[tokio::test]
