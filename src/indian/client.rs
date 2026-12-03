@@ -2,13 +2,14 @@ use anyhow::Result;
 
 use super::models::IndianVideo;
 
-/// Dedicated Indian MMS search categories and terms rotated across ticks (North-East, Gen-Z, & College MMS prioritized).
+/// Dedicated Indian MMS search categories and terms rotated across ticks (Latest, North-East, Gen-Z, & College MMS prioritized).
 pub const INDIAN_SEARCHES: &[&str] = &[
+    "latest",
     "north east",
     "tripura",
+    "baddie",
     "assamese",
     "college",
-    "baddie",
     "manipuri",
     "nepali",
     "snapchat",
@@ -79,60 +80,61 @@ impl IndianClient {
     pub async fn fetch_indian_videos(&self, query: &str, _count: u32, page: u32) -> Result<Vec<IndianVideo>> {
         let mut all: Vec<IndianVideo> = Vec::new();
         let page_num = std::cmp::max(1, page);
-
-        // Search queries on /porn-videos/?s=... only have 1-2 recent pages
         let search_page = (page_num - 1) % 2 + 1;
+        let clean_q = if query.trim().is_empty() { "latest" } else { query.trim() };
 
-        // 1. TOP PRIORITY: Search the specific Gen-Z / North-East / College query on /porn-videos/
-        let clean_q = if query.trim().is_empty() { "north east" } else { query.trim() };
-        if let Ok(fsi_videos) = self.fetch_fsiblog(clean_q, search_page).await {
-            all.extend(fsi_videos);
-        }
-
-        // 2. High Priority: Newest daily uploads from /porn-videos/ (pages 1..=8 are freshest 2026)
-        let latest_page = (page_num - 1) % 8 + 1;
-        if let Ok(latest_vids) = self.fetch_fsiblog_latest(latest_page).await {
-            all.extend(latest_vids);
-        }
-
-        // 3. High Priority: Dedicated /category/college/ (pages 1..=5)
-        let college_page = (page_num - 1) % 5 + 1;
-        if let Ok(cat_college) = self.fetch_fsiblog_category_college(college_page).await {
-            all.extend(cat_college);
-        }
-
-        // 4. If below 8 videos, supplement with North-East & Gen-Z baddie searches
-        if all.len() < 8 {
-            let sec_query = if clean_q.contains("north") || clean_q.contains("tripura") || clean_q.contains("assamese") {
-                "baddie"
-            } else {
-                "north east"
-            };
-            if let Ok(sec_videos) = self.fetch_fsiblog(sec_query, 1).await {
-                all.extend(sec_videos);
+        // 1. Fetch query-specific feed first so every rotated query produces distinct videos!
+        if clean_q.eq_ignore_ascii_case("latest") {
+            let latest_page = (page_num - 1) % 8 + 1;
+            if let Ok(latest_vids) = self.fetch_fsiblog_latest(latest_page).await {
+                all.extend(latest_vids);
+            }
+        } else if clean_q.eq_ignore_ascii_case("college") || clean_q.eq_ignore_ascii_case("college mms") {
+            let college_page = (page_num - 1) % 5 + 1;
+            if let Ok(cat_college) = self.fetch_fsiblog_category_college(college_page).await {
+                all.extend(cat_college);
+            }
+            if let Ok(fsi_videos) = self.fetch_fsiblog(clean_q, search_page).await {
+                all.extend(fsi_videos);
+            }
+        } else {
+            if let Ok(fsi_videos) = self.fetch_fsiblog(clean_q, search_page).await {
+                all.extend(fsi_videos);
             }
         }
 
-        // Deduplicate by ID AND normalized title so near-identical duplicates are removed
-        let mut seen_ids = std::collections::HashSet::new();
-        let mut seen_titles = std::collections::HashSet::new();
-        all.retain(|v| {
-            let clean_title = strip_title_emojis(&v.title).to_lowercase();
-            seen_ids.insert(v.id.clone()) && seen_titles.insert(clean_title)
-        });
+        // Filter query-specific results first so we know if we need to supplement
+        let filter_and_dedup = |items: Vec<IndianVideo>| -> Vec<IndianVideo> {
+            let mut seen_ids = std::collections::HashSet::new();
+            let mut seen_titles = std::collections::HashSet::new();
+            let mut out: Vec<IndianVideo> = items
+                .into_iter()
+                .filter(|v| {
+                    let clean_title = strip_title_emojis(&v.title).to_lowercase();
+                    (v.date_key == 0 || v.date_key >= 20250101)
+                        && is_authentic_real_indian_mms(&v.title, &v.url)
+                        && seen_ids.insert(v.id.clone())
+                        && seen_titles.insert(clean_title)
+                })
+                .collect();
+            out.sort_by(|a, b| b.date_key.cmp(&a.date_key));
+            out
+        };
 
-        // Strict Gen-Z / North-East / College authenticity filter:
-        // Reject dehati/village, aunty/bhabhi/married, clickbait/merged/fake, and stale pre-2025 uploads
-        let mut filtered: Vec<IndianVideo> = all
-            .into_iter()
-            .filter(|v| {
-                (v.date_key == 0 || v.date_key >= 20250101)
-                    && is_authentic_real_indian_mms(&v.title, &v.url)
-            })
-            .collect();
+        let mut filtered = filter_and_dedup(all);
 
-        // Sort strictly newest-first so latest 2026 uploads are always posted first
-        filtered.sort_by(|a, b| b.date_key.cmp(&a.date_key));
+        // 2. Supplement with latest /porn-videos/ or /category/college/ only if query returned < 4 fresh matches
+        if filtered.len() < 4 {
+            let latest_page = (page_num - 1) % 8 + 1;
+            if let Ok(latest_vids) = self.fetch_fsiblog_latest(latest_page).await {
+                filtered.extend(latest_vids);
+            }
+            let college_page = (page_num - 1) % 5 + 1;
+            if let Ok(cat_college) = self.fetch_fsiblog_category_college(college_page).await {
+                filtered.extend(cat_college);
+            }
+            filtered = filter_and_dedup(filtered);
+        }
 
         Ok(filtered)
     }

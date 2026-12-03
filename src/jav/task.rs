@@ -39,7 +39,11 @@ pub async fn run(data: Data, http: Arc<serenity::Http>) {
         }
     };
 
-    let mut tick_idx: usize = 0;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut tick_idx: usize = (now_secs / 900) as usize;
 
     loop {
         let query = JAV_SEARCHES[tick_idx % JAV_SEARCHES.len()];

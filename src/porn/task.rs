@@ -42,8 +42,12 @@ pub async fn run(data: Data, http: Arc<serenity::Http>) {
         Err(e) => { error!("Failed to create BeegTvClient: {:#}", e); return; }
     };
 
-    let mut tick_count = 0usize;
-    let mut category_index = 0usize;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut tick_count = (now_secs / 1200) as usize;
+    let mut category_index = tick_count;
 
     loop {
         let page = (tick_count % 50 + 1) as u32;

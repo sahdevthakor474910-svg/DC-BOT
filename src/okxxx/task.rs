@@ -29,7 +29,11 @@ pub async fn run(data: Data, http: Arc<serenity::Http>) {
         }
     };
 
-    let mut tick: u64 = 0;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut tick: u64 = now_secs / 1500;
 
     loop {
         match client.fetch_for_tick(tick).await {

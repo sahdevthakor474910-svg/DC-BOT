@@ -12,8 +12,12 @@ use crate::telegram::client::{TelegramClient, TelegramPostItem};
 use super::client::{is_northeast_text, strip_title_emojis, IndianClient, INDIAN_SEARCHES};
 use super::models::IndianVideo;
 
-/// In-memory LRU / FIFO set of recently posted video IDs and titles to guarantee NO duplicate or repetitive posts
+/// In-memory LRU / FIFO set of recently posted `channel_id:video_id` / `channel_id:clean_title` keys
 static RECENT_POSTED: LazyLock<RwLock<HashSet<String>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
+
+/// Tracks Discord channels whose recent message history has already been hydrated after startup
+static HYDRATED_CHANNELS: LazyLock<RwLock<HashSet<u64>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
 
 /// Separate in-memory deduplication set for Telegram channel posts
@@ -295,6 +299,69 @@ async fn post_to_telegram(
     posted_tg
 }
 
+/// Hydrate `RECENT_POSTED` and `seen_indian` from the last 50 messages in a Discord channel.
+/// Protects against duplicate re-posts when Render restarts and wipes ephemeral SQLite.
+async fn hydrate_channel_seen_history(
+    data: &Data,
+    http: &Arc<serenity::Http>,
+    channel: serenity::ChannelId,
+    guild_id: &str,
+) {
+    let ch_id = channel.get();
+    if let Ok(done) = HYDRATED_CHANNELS.read() {
+        if done.contains(&ch_id) {
+            return;
+        }
+    }
+
+    if let Ok(messages) = channel.messages(http, serenity::GetMessages::new().limit(50)).await {
+        let mut hydrated_count = 0usize;
+        for msg in messages {
+            if !msg.author.bot {
+                continue;
+            }
+            for embed in msg.embeds {
+                if let Some(title) = embed.title {
+                    let clean = strip_title_emojis(&title).to_lowercase();
+                    if !clean.is_empty() {
+                        if let Ok(mut recent) = RECENT_POSTED.write() {
+                            recent.insert(format!("{}:{}", ch_id, clean));
+                        }
+                        hydrated_count += 1;
+                    }
+                }
+                if let Some(embed_url) = embed.url {
+                    if let Some(hex_part) = embed_url
+                        .split("url=")
+                        .nth(1)
+                        .and_then(|s| s.split('&').next())
+                    {
+                        if let Ok(orig_url) = crate::web::decode_hex(hex_part) {
+                            if let Some(slug) = crate::web::extract_fsiblog_id(&orig_url) {
+                                let fsi_id = format!("fsi_{}", slug);
+                                if let Ok(mut recent) = RECENT_POSTED.write() {
+                                    recent.insert(format!("{}:{}", ch_id, fsi_id.to_lowercase()));
+                                }
+                                let _ = queries::mark_indian_seen(&data.db, guild_id, &fsi_id).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if hydrated_count > 0 {
+            info!(
+                "🇮🇳 Hydrated {} recent Indian video entries from Discord history for channel {}",
+                hydrated_count, ch_id
+            );
+        }
+    }
+
+    if let Ok(mut done) = HYDRATED_CHANNELS.write() {
+        done.insert(ch_id);
+    }
+}
+
 async fn post_videos(
     data: &Data,
     http: &Arc<serenity::Http>,
@@ -336,6 +403,11 @@ async fn post_videos(
             }
         };
         let channel = serenity::ChannelId::new(channel_id_u64);
+
+        if !force {
+            hydrate_channel_seen_history(data, http, channel, &cfg.guild_id).await;
+        }
+
         let mut posted_this_tick = 0usize;
 
         // Keep newest-first order (sorted by date_key descending in fetch_indian_videos)
@@ -347,11 +419,13 @@ async fn post_videos(
 
             let item_id = video.id.trim().to_lowercase();
             let clean_title = strip_title_emojis(&video.title).to_lowercase();
+            let ch_id_key = format!("{}:{}", channel_id_u64, item_id);
+            let ch_title_key = format!("{}:{}", channel_id_u64, clean_title);
 
             if !force {
-                // 1. Fast In-Memory Deduplication: check if already posted recently
+                // 1. Fast In-Memory Deduplication: check if already posted recently in this channel
                 if let Ok(recent) = RECENT_POSTED.read() {
-                    if recent.contains(&item_id) || recent.contains(&clean_title) {
+                    if recent.contains(&ch_id_key) || recent.contains(&ch_title_key) {
                         continue;
                     }
                 }
@@ -442,11 +516,11 @@ async fn post_videos(
                     info!("🇮🇳 Posted Indian MMS video {} to guild {}", video.id, cfg.guild_id);
                     // Record in in-memory set immediately to prevent duplicate sends across ticks and threads
                     if let Ok(mut recent) = RECENT_POSTED.write() {
-                        recent.insert(item_id.clone());
-                        recent.insert(clean_title.clone());
-                        if recent.len() > 1000 {
+                        if recent.len() > 2000 {
                             recent.clear();
                         }
+                        recent.insert(ch_id_key);
+                        recent.insert(ch_title_key);
                     }
                     // Mark as seen in SQLite database
                     if let Err(e) = queries::mark_indian_seen(&data.db, &cfg.guild_id, &video.id).await {
