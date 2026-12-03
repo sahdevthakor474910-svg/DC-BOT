@@ -14,7 +14,6 @@ pub const INDIAN_SEARCHES: &[&str] = &[
     "nepali",
     "snapchat",
     "disappearing",
-    "video call",
     "college girl",
     "girlfriend",
     "northeast",
@@ -26,7 +25,6 @@ pub const INDIAN_SEARCHES: &[&str] = &[
     "kolkata",
     "nri",
     "instagram",
-    "chamet",
     "college mms",
 ];
 
@@ -587,6 +585,17 @@ pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
         return false;
     }
 
+    // 2d. Video call / webcam / live-stream app blacklist:
+    const VIDEO_CALL_BLACKLIST: &[&str] = &[
+        "video call", "videocall", "video-call", "on call", "whatsapp",
+        "chamet", "livecam", "live cam", "cam show", "camshow", "webcam",
+        "stripchat", "bigo", "tango live",
+    ];
+
+    if VIDEO_CALL_BLACKLIST.iter().any(|&w| combined.contains(w)) {
+        return false;
+    }
+
     // 3. Fake / Clickbait / Compilation / Celebrity Bait blacklist:
     const CLICKBAIT_BLACKLIST: &[&str] = &[
         "merged", "compilation", "payal gaming", "anjali arora", "kacha badam",
@@ -658,7 +667,7 @@ pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
         "jaipur", "chudai", "scandal", "leaked",
         "college", "girlfriend", "baddie", "viral video", "viral mms",
         "sharma", "verma", "singh", "patel", "gupta", "kumar", "kaur",
-        "instagram", "snapchat", "chamet", "video call", "disappearing",
+        "instagram", "snapchat", "disappearing",
         "reels", "influencer", "selfie", "nri",
         "northeast", "north east", "north-east", "tripura", "assamese",
         "assam", "manipuri", "manipur", "mizoram", "mizo", "nagaland",
@@ -727,14 +736,19 @@ mod tests {
         assert!(!is_authentic_real_indian_mms("Dark skin Indian girl mms", ""));
         assert!(is_authentic_real_indian_mms("Emotional Indian college girlfriend video", ""));
 
+        // Video call / webcam app clips should be rejected
+        assert!(!is_authentic_real_indian_mms("Assamese girl video call showing juicy boobs and pussy", ""));
+        assert!(!is_authentic_real_indian_mms("20yo slim Punjabi girlfriend showing boobs on video call", ""));
+        assert!(!is_authentic_real_indian_mms("Chamet Bengali girl boobs showing for money on video call", ""));
+        assert!(!is_authentic_real_indian_mms("Beautiful GF on call shows round boobs", ""));
+
         // Genuine Gen-Z / North-East / College Indian MMS should be accepted
         assert!(is_authentic_real_indian_mms("Big boobs Tripura girl taking her topless viral selfie", ""));
         assert!(is_authentic_real_indian_mms("Virgin Northeast college girl stripping nude show", ""));
-        assert!(is_authentic_real_indian_mms("Assamese girl video call showing juicy boobs and pussy", ""));
+        assert!(is_authentic_real_indian_mms("Slim Assamese girlfriend sharing 3 nude videos", ""));
         assert!(is_authentic_real_indian_mms("Indian baddie dick sucking POV viral MMS shared online", ""));
         assert!(is_authentic_real_indian_mms("Girlfriend sex video shared in disappearing mode to friend", ""));
         assert!(is_authentic_real_indian_mms("Hairy pussy unmarried girl nude video making for lover", "https://www.fsiblogmms.com/mms/hairy-pussy-unmarried-girl-nude-video/"));
-        assert!(is_authentic_real_indian_mms("20yo slim Punjabi girlfriend showing boobs on video call", ""));
     }
 
     #[test]
