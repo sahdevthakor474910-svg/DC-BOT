@@ -18,3 +18,9 @@ services:
         sync: false
       - key: DEPLOY_COMMANDS
         value: "true"
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHANNEL_ID
+        sync: false
+      - key: TELEGRAM_MEDIA_PROXY_URL
+        sync: false

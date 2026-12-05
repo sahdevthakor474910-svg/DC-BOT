@@ -48,6 +48,14 @@ impl AppConfig {
                 .trim_matches('\'')
                 .to_string()
         };
+        let first_env = |keys: &[&str]| -> String {
+            keys.iter()
+                .map(|k| clean_env(k))
+                .find(|v| !v.is_empty())
+                .unwrap_or_default()
+        };
+        let raw_tg_channel = first_env(&["TELEGRAM_CHANNEL_ID", "TELEGRAM_CHAT_ID", "TG_CHANNEL_ID"]);
+        let telegram_channel_id = normalize_telegram_channel_id(&raw_tg_channel);
 
         Ok(Self {
             discord_token: env::var("DISCORD_TOKEN")
@@ -85,12 +93,52 @@ impl AppConfig {
             .trim_end_matches('/')
             .to_string(),
             gemini_api_key: clean_env("GEMINI_API_KEY"),
-            telegram_bot_token: clean_env("TELEGRAM_BOT_TOKEN"),
-            telegram_channel_id: clean_env("TELEGRAM_CHANNEL_ID"),
+            telegram_bot_token: first_env(&["TELEGRAM_BOT_TOKEN", "TG_BOT_TOKEN", "TELEGRAM_TOKEN"]),
+            telegram_channel_id,
             telegram_media_proxy_url: clean_env("TELEGRAM_MEDIA_PROXY_URL"),
             telegram_use_render_stream: env::var("TELEGRAM_USE_RENDER_STREAM")
                 .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
                 .unwrap_or(false),
         })
+    }
+}
+
+/// Normalize Telegram channel identifiers so links like `https://t.me/c/5613838445`,
+/// bare positive numeric IDs (`5613838445`), or `https://t.me/channelname` work cleanly.
+pub fn normalize_telegram_channel_id(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if let Some(after_c) = s.split("t.me/c/").nth(1) {
+        let digits: String = after_c.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return format!("-100{}", digits);
+        }
+    }
+    if let Some(after_tme) = s.split("t.me/").nth(1) {
+        let handle = after_tme.split('/').next().unwrap_or("").trim().trim_start_matches('@');
+        if !handle.is_empty() && !handle.starts_with('+') {
+            return format!("@{}", handle);
+        }
+    }
+    if s.chars().all(|c| c.is_ascii_digit()) && s.len() >= 8 {
+        return format!("-100{}", s);
+    }
+    s.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_telegram_channel_id() {
+        assert_eq!(normalize_telegram_channel_id("-1005613838445"), "-1005613838445");
+        assert_eq!(normalize_telegram_channel_id("https://t.me/c/5613838445"), "-1005613838445");
+        assert_eq!(normalize_telegram_channel_id("https://t.me/c/5613838445/42"), "-1005613838445");
+        assert_eq!(normalize_telegram_channel_id("5613838445"), "-1005613838445");
+        assert_eq!(normalize_telegram_channel_id("@mychannel"), "@mychannel");
+        assert_eq!(normalize_telegram_channel_id("https://t.me/mychannel"), "@mychannel");
     }
 }

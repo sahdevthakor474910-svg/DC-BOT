@@ -36,29 +36,37 @@ pub const INDIAN_SEARCHES: &[&str] = &[
 
 pub struct IndianClient {
     http: reqwest::Client,
+    download_http: reqwest::Client,
 }
 
 impl IndianClient {
     pub fn new() -> Result<Self> {
+        let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
+                  AppleWebKit/537.36 (KHTML, like Gecko) \
+                  Chrome/124.0.0.0 Safari/537.36";
         let http = reqwest::Client::builder()
-            .user_agent(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
-                 AppleWebKit/537.36 (KHTML, like Gecko) \
-                 Chrome/124.0.0.0 Safari/537.36",
-            )
+            .user_agent(ua)
             .timeout(std::time::Duration::from_secs(12))
             .build()?;
-        Ok(Self { http })
+        let download_http = reqwest::Client::builder()
+            .user_agent(ua)
+            .timeout(std::time::Duration::from_secs(90))
+            .build()?;
+        Ok(Self { http, download_http })
     }
 
-    /// Download raw MP4 bytes for Discord video attachment if `Content-Length` is within `max_bytes` (saves bandwidth).
+    /// Download raw MP4 bytes for Discord/Telegram attachment if `Content-Length` is within `max_bytes`.
     pub async fn download_bytes_under_limit(&self, url: &str, max_bytes: usize) -> Result<Option<Vec<u8>>> {
-        let mut req = self.http.get(url);
+        let mut req = self.download_http.get(url);
         if url.contains("fsiblog") {
             let domain = if url.contains("fsiblogxx") { "fsiblogxx.com" } else { "fsiblogmms.com" };
             req = req
                 .header("Referer", format!("https://www.{}/", domain))
                 .header("Origin", format!("https://www.{}", domain));
+        } else if url.contains("kamababa7") || url.contains("kamababa29") {
+            req = req.header("Referer", "https://kamababa29.com/");
+        } else if url.contains("kamababa.cam") {
+            req = req.header("Referer", "https://kamababa.cam/");
         }
         let resp = req.send().await?.error_for_status()?;
         if let Some(len) = resp.content_length() {

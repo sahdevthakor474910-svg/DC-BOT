@@ -179,7 +179,11 @@ async fn main() -> Result<()> {
             if app_config.telegram_media_proxy_url.is_empty() { "off" } else { "cloudflare" }
         );
     } else {
-        info!("📱 Telegram auto-poster disabled (set TELEGRAM_BOT_TOKEN & TELEGRAM_CHANNEL_ID to enable)");
+        info!(
+            "📱 Telegram auto-poster disabled (TELEGRAM_BOT_TOKEN={}, TELEGRAM_CHANNEL_ID={})",
+            if app_config.telegram_bot_token.is_empty() { "missing" } else { "set" },
+            if app_config.telegram_channel_id.is_empty() { "missing" } else { "set" }
+        );
     }
 
     // Ensure the data directory exists for SQLite

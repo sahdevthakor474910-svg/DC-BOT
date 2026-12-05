@@ -404,10 +404,10 @@ async fn post_to_telegram(
             tg_client.post_item(&tg_item).await
         };
 
-        // If URL delivery failed (e.g., > 20 MB URL download rejected by Telegram), fallback to <= 45 MB multipart upload
+        // If URL delivery failed (e.g., > 20 MB URL download rejected by Telegram), fallback to <= 25 MB multipart upload
         if send_res.is_err() && preloaded.is_none() && !resolved_mp4.contains(".m3u8") {
             if let Ok(Some(bytes)) = client
-                .download_bytes_under_limit(&resolved_mp4, 45 * 1024 * 1024)
+                .download_bytes_under_limit(&resolved_mp4, 25 * 1024 * 1024)
                 .await
             {
                 preloaded = Some(bytes);
@@ -458,9 +458,12 @@ async fn post_to_telegram(
                 posted_tg += 1;
             }
             Err(e) => {
-                error!("Failed to post playable video {} to Telegram: {:#}", video.id, e);
-                if let Ok(mut recent) = RECENT_TELEGRAM_POSTED.write() {
-                    recent.insert(item_id);
+                let err_msg = format!("{:#}", e);
+                error!("Failed to post playable video {} to Telegram: {}", video.id, err_msg);
+                if err_msg.contains("photo-only fallback disabled") {
+                    if let Ok(mut recent) = RECENT_TELEGRAM_POSTED.write() {
+                        recent.insert(item_id);
+                    }
                 }
             }
         }
