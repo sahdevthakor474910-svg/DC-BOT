@@ -29,6 +29,9 @@ pub struct AppConfig {
     /// Allow routing Telegram video fetches through Render's `/stream/video.mp4` when no Cloudflare Worker
     /// proxy is configured (`false` by default to protect Render's 5 GB monthly bandwidth limit).
     pub telegram_use_render_stream: bool,
+    /// Allow downloading & uploading raw MP4 attachments directly to Discord (`false` by default
+    /// to protect Render's 5 GB monthly bandwidth limit).
+    pub discord_upload_mp4_attachments: bool,
 }
 
 impl AppConfig {
@@ -97,6 +100,9 @@ impl AppConfig {
             telegram_channel_id,
             telegram_media_proxy_url: clean_env("TELEGRAM_MEDIA_PROXY_URL"),
             telegram_use_render_stream: env::var("TELEGRAM_USE_RENDER_STREAM")
+                .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+                .unwrap_or(false),
+            discord_upload_mp4_attachments: env::var("DISCORD_UPLOAD_MP4_ATTACHMENTS")
                 .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
                 .unwrap_or(false),
         })

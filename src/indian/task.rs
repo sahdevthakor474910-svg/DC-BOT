@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
@@ -23,6 +24,30 @@ static HYDRATED_CHANNELS: LazyLock<RwLock<HashSet<u64>>> =
 /// Separate in-memory deduplication set for Telegram channel posts
 static RECENT_TELEGRAM_POSTED: LazyLock<RwLock<HashSet<String>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
+
+/// Rolling 24h guard for server-relayed Telegram uploads (protects Render's 5 GB/month limit when no Cloudflare Worker is set)
+static DAILY_RELAY_DAY: AtomicU64 = AtomicU64::new(0);
+static DAILY_RELAY_BYTES: AtomicU64 = AtomicU64::new(0);
+const MAX_DAILY_RELAY_BYTES: u64 = 120 * 1024 * 1024;
+const MAX_RELAY_CLIP_BYTES: usize = 10 * 1024 * 1024;
+
+fn relay_budget_available() -> bool {
+    let today = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / 86_400;
+    let prev_day = DAILY_RELAY_DAY.load(Ordering::Relaxed);
+    if prev_day != today {
+        DAILY_RELAY_DAY.store(today, Ordering::Relaxed);
+        DAILY_RELAY_BYTES.store(0, Ordering::Relaxed);
+    }
+    DAILY_RELAY_BYTES.load(Ordering::Relaxed) < MAX_DAILY_RELAY_BYTES
+}
+
+fn record_relay_bytes(len: usize) {
+    DAILY_RELAY_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+}
 
 /// Single tick exposed for `/admin force-refresh` and `/post`.
 /// Always checks page 1 first (newest 2026 uploads), stepping through pages 1..=5 only if already posted.
@@ -374,17 +399,25 @@ async fn post_to_telegram(
         let (tag_name, views_str, play_url) = build_video_metadata(data, video);
 
         // Prefer zero-Render-bandwidth URL delivery when using proxy, Render stream, or open-CDN sites (kamababa29/kamababa.cam).
-        // For Referer-locked FsiBlog URLs without a proxy, preload up to 25 MB so Telegram gets a real video instead of a photo.
+        // Server-relayed uploads are capped at 10 MB/clip and 120 MB/day so Render's 5 GB/month limit is never drained.
         let can_try_url_first = !resolved_mp4.contains("fsiblog")
             || !data.config.telegram_media_proxy_url.is_empty()
             || data.config.telegram_use_render_stream;
 
-        let mut preloaded = if !can_try_url_first && !resolved_mp4.contains(".m3u8") {
-            client
-                .download_bytes_under_limit(&resolved_mp4, 25 * 1024 * 1024)
+        let mut preloaded = if !can_try_url_first
+            && !resolved_mp4.contains(".m3u8")
+            && relay_budget_available()
+        {
+            match client
+                .download_bytes_under_limit(&resolved_mp4, MAX_RELAY_CLIP_BYTES)
                 .await
-                .ok()
-                .flatten()
+            {
+                Ok(Some(bytes)) => {
+                    record_relay_bytes(bytes.len());
+                    Some(bytes)
+                }
+                _ => None,
+            }
         } else {
             None
         };
@@ -404,12 +437,17 @@ async fn post_to_telegram(
             tg_client.post_item(&tg_item).await
         };
 
-        // If URL delivery failed (e.g., > 20 MB URL download rejected by Telegram), fallback to <= 25 MB multipart upload
-        if send_res.is_err() && preloaded.is_none() && !resolved_mp4.contains(".m3u8") {
+        // If URL delivery failed (e.g., CDN rejected TelegramBot UA), fallback to <= 10 MB relay only within daily budget
+        if send_res.is_err()
+            && preloaded.is_none()
+            && !resolved_mp4.contains(".m3u8")
+            && relay_budget_available()
+        {
             if let Ok(Some(bytes)) = client
-                .download_bytes_under_limit(&resolved_mp4, 25 * 1024 * 1024)
+                .download_bytes_under_limit(&resolved_mp4, MAX_RELAY_CLIP_BYTES)
                 .await
             {
+                record_relay_bytes(bytes.len());
                 preloaded = Some(bytes);
                 let tg_item = TelegramPostItem {
                     id: &video.id,
@@ -784,8 +822,9 @@ async fn post_videos(
                 embed = embed.image(&video.default_thumb);
             }
 
-            // Attempt to download MP4 ONLY if Content-Length <= 8MB (saves Render bandwidth!)
-            let maybe_bytes = if !resolved_mp4.contains(".m3u8") {
+            // Only download & attach raw MP4 bytes on Discord if DISCORD_UPLOAD_MP4_ATTACHMENTS=true;
+            // default false saves gigabytes/month of Render outbound bandwidth.
+            let maybe_bytes = if data.config.discord_upload_mp4_attachments && !resolved_mp4.contains(".m3u8") {
                 client
                     .download_bytes_under_limit(&resolved_mp4, 8 * 1024 * 1024)
                     .await
@@ -801,6 +840,12 @@ async fn post_videos(
                 let msg = serenity::CreateMessage::new()
                     .embed(embed.clone())
                     .add_file(attachment);
+                channel.send_message(http, msg).await
+            } else if !resolved_mp4.contains("fsiblog") && !resolved_mp4.contains(".m3u8") {
+                // Open CDN links (kamababa29/kamababa.cam) play natively in Discord with 0 MB Render egress
+                let msg = serenity::CreateMessage::new()
+                    .content(&resolved_mp4)
+                    .embed(embed.clone());
                 channel.send_message(http, msg).await
             } else {
                 let msg = serenity::CreateMessage::new()

@@ -89,7 +89,7 @@ pub async fn run(data: Data, http: Arc<serenity::Http>) {
 async fn post_clips(
     data: &Data,
     http: &Arc<serenity::Http>,
-    client: &PornClipsClient,
+    _client: &PornClipsClient,
     clips: &[super::models::RedGifsGif],
     force: bool,
 ) -> Result<usize> {
@@ -153,14 +153,8 @@ async fn post_clips(
                 _ => continue,
             };
 
-            // Attempt to download MP4 if small enough (< 8MB) to send as file attachment.
-            // If download fails, file is too big, or upload fails, we seamlessly post the RedGIFs URL
-            // which Discord embeds natively with its built-in video player!
-            let maybe_bytes = match client.download_bytes(sd_url).await {
-                Ok(b) if b.len() <= 8 * 1024 * 1024 => Some(b),
-                _ => None,
-            };
-
+            // Post the direct RedGIFs MP4 URL directly so Discord plays it natively with 0 MB Render bandwidth!
+            // (Avoids downloading/re-uploading up to 8 MB per clip across Render's 5 GB monthly limit.)
             // Format duration as mm:ss
             let dur_secs = clip.duration.unwrap_or(15.0) as u64;
             let dur_str = format!("{}:{:02}", dur_secs / 60, dur_secs % 60);
@@ -194,31 +188,10 @@ async fn post_clips(
 
             let clean_sd = sd_url.trim_end_matches('/');
 
-            let send_result = if let Some(bytes) = maybe_bytes {
-                let filename = format!("{}.mp4", clip.id);
-                let attachment = serenity::CreateAttachment::bytes(bytes, filename);
-                let msg = serenity::CreateMessage::new()
-                    .embed(embed.clone())
-                    .add_file(attachment);
-                channel.send_message(http, msg).await
-            } else {
-                let msg = serenity::CreateMessage::new()
-                    .content(clean_sd)
-                    .embed(embed.clone());
-                channel.send_message(http, msg).await
-            };
-
-            // If attachment upload failed (e.g. Discord 413 Payload Too Large), retry immediately with direct MP4 URL!
-            let final_result = match send_result {
-                Ok(m) => Ok(m),
-                Err(e) => {
-                    warn!("Attachment upload failed for clip {}, falling back to direct MP4 URL: {:#}", item_id, e);
-                    let fallback_msg = serenity::CreateMessage::new()
-                        .content(clean_sd)
-                        .embed(embed);
-                    channel.send_message(http, fallback_msg).await
-                }
-            };
+            let msg = serenity::CreateMessage::new()
+                .content(clean_sd)
+                .embed(embed);
+            let final_result = channel.send_message(http, msg).await;
 
             match final_result {
                 Ok(_) => {

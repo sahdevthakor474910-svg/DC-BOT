@@ -68,20 +68,29 @@ impl IndianClient {
         } else if url.contains("kamababa.cam") {
             req = req.header("Referer", "https://kamababa.cam/");
         }
-        let resp = req.send().await?.error_for_status()?;
+        let mut resp = req.send().await?.error_for_status()?;
         if let Some(len) = resp.content_length() {
             if len as usize > max_bytes {
                 return Ok(None);
             }
         }
-        let bytes = resp.bytes().await?;
-        if bytes.len() > max_bytes {
-            return Ok(None);
+        // Stream chunk-by-chunk and abort immediately if size exceeds max_bytes (prevents buffering oversized chunked streams)
+        let mut buf: Vec<u8> = Vec::with_capacity(
+            resp.content_length()
+                .map(|l| (l as usize).min(max_bytes))
+                .unwrap_or(64 * 1024),
+        );
+        while let Some(chunk) = resp.chunk().await? {
+            if buf.len() + chunk.len() > max_bytes {
+                return Ok(None);
+            }
+            buf.extend_from_slice(&chunk);
         }
-        Ok(Some(bytes.to_vec()))
+        Ok(Some(buf))
     }
 
     /// Download raw MP4 bytes for Discord video attachment (< 8MB).
+    #[allow(dead_code)]
     pub async fn download_bytes(&self, url: &str) -> Result<Vec<u8>> {
         match self.download_bytes_under_limit(url, 8 * 1024 * 1024).await? {
             Some(b) => Ok(b),

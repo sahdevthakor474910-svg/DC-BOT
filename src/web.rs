@@ -32,7 +32,7 @@ pub fn create_router(data: Data) -> axum::Router {
 
 /// Dynamic playback screen serving the custom HTML5 video player with embed fallback.
 pub async fn play_handler(
-    State(_data): State<Data>,
+    State(data): State<Data>,
     Query(query): Query<PlayQuery>,
 ) -> Response {
     // 1. Decode hex url to get target URL (can be page URL or already direct MP4)
@@ -344,10 +344,19 @@ pub async fn play_handler(
 
     let direct_mp4_url = direct_mp4_url.replace("&amp;", "&");
 
-    // 3. Hex-encode the direct MP4 URL for the streaming proxy
+    // 3. Prefer Cloudflare Worker proxy or open-CDN URL so video playback uses 0 MB Render bandwidth;
+    // only fall back to Render's `/stream` proxy when Referer-locked without a Worker configured.
     let stream_url = if !direct_mp4_url.is_empty() && direct_mp4_url.starts_with("http") {
-        let proxy_url_hex = encode_hex(&direct_mp4_url);
-        format!("/stream?url={}", proxy_url_hex)
+        if !data.config.telegram_media_proxy_url.is_empty() && !direct_mp4_url.contains(".m3u8") {
+            crate::telegram::client::build_proxy_url(&data.config.telegram_media_proxy_url, &direct_mp4_url)
+        } else if (direct_mp4_url.contains("kamababa") || direct_mp4_url.contains("redgifs.com"))
+            && !direct_mp4_url.contains(".m3u8")
+        {
+            direct_mp4_url.clone()
+        } else {
+            let proxy_url_hex = encode_hex(&direct_mp4_url);
+            format!("/stream?url={}", proxy_url_hex)
+        }
     } else {
         String::new()
     };
