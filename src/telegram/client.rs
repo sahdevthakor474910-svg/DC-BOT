@@ -56,8 +56,9 @@ impl TelegramClient {
     pub async fn post_item(&self, item: &TelegramPostItem<'_>) -> Result<()> {
         let caption = build_caption(item);
 
-        // 1. Try sending full playable video via zero-Render-bandwidth proxy or open CDN URL
-        if !item.mp4_url.is_empty() && !item.mp4_url.contains(".m3u8") {
+        // 1. Try sending full playable video via zero-Render-bandwidth proxy and/or open CDN URL
+        //    (skip if preloaded_bytes is already supplied on retry)
+        if item.preloaded_bytes.is_none() && !item.mp4_url.is_empty() && !item.mp4_url.contains(".m3u8") {
             if !self.media_proxy_url.is_empty() {
                 let proxied = build_proxy_url(&self.media_proxy_url, item.mp4_url);
                 match self.send_video_by_url(&proxied, &caption, item.play_url).await {
@@ -69,7 +70,8 @@ impl TelegramClient {
                         warn!("Telegram proxy sendVideo failed for {}: {:#}", item.id, e);
                     }
                 }
-            } else if !item.mp4_url.contains("fsiblog") {
+            }
+            if !item.mp4_url.contains("fsiblog") {
                 match self.send_video_by_url(item.mp4_url, &caption, item.play_url).await {
                     Ok(()) => {
                         info!("📱 Telegram: posted full video {} via direct CDN URL", item.id);
