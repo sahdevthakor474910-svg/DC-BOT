@@ -29,7 +29,7 @@ static RECENT_TELEGRAM_POSTED: LazyLock<RwLock<HashSet<String>>> =
 static DAILY_RELAY_DAY: AtomicU64 = AtomicU64::new(0);
 static DAILY_RELAY_BYTES: AtomicU64 = AtomicU64::new(0);
 const MAX_DAILY_RELAY_BYTES: u64 = 120 * 1024 * 1024;
-const MAX_RELAY_CLIP_BYTES: usize = 10 * 1024 * 1024;
+const MAX_RELAY_CLIP_BYTES: usize = 16 * 1024 * 1024;
 
 fn relay_budget_available() -> bool {
     let today = std::time::SystemTime::now()
@@ -109,6 +109,17 @@ pub async fn run(data: Data, http: Arc<serenity::Http>) {
     let mut tick_idx: usize = ((now_secs / 600) % 100) as usize;
 
     loop {
+        let has_discord_target = queries::get_all_guild_configs(&data.db)
+            .await
+            .map(|c| c.iter().any(|g| g.indian_channel_id.is_some()))
+            .unwrap_or(false);
+
+        if !has_discord_target && !data.config.telegram_enabled() {
+            info!("🇮🇳 Skipping Indian tick: no Discord indian_channel_id configured and Telegram disabled (missing TELEGRAM_BOT_TOKEN / TELEGRAM_CHANNEL_ID)");
+            tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+            continue;
+        }
+
         // Always prioritize newest page (1), advancing to 2..=10 only if page 1 items were already seen
         let mut posted_any = false;
         for page in 1..=10 {

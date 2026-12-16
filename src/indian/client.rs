@@ -2,12 +2,16 @@ use anyhow::Result;
 
 use super::models::IndianVideo;
 
-/// Dedicated Indian MMS search categories and terms rotated across ticks (18+ Teen, Hardcore, Doggy-style, Video Call, North-East, Gen-Z, & College sex prioritized).
+/// Dedicated Indian MMS search categories and terms rotated across ticks (Hardcore fuck, Doggy-style, 18+ Teen, Cowgirl, Missionary, Video Call, North-East, & College sex prioritized — no blowjob-only clips).
 pub const INDIAN_SEARCHES: &[&str] = &[
-    "teen",
-    "19yo",
     "hardcore",
     "doggy-style",
+    "teen",
+    "19yo",
+    "cowgirl",
+    "missionary",
+    "riding",
+    "college-sex",
     "video call",
     "latest",
     "north east",
@@ -17,7 +21,6 @@ pub const INDIAN_SEARCHES: &[&str] = &[
     "college",
     "manipuri",
     "nepali",
-    "blowjob",
     "couple",
     "snapchat",
     "disappearing",
@@ -98,7 +101,7 @@ impl IndianClient {
         }
     }
 
-    /// Fetch latest, authentic Gen-Z / North-East / 18+ Teen / College Indian videos across FsiBlog, Kamababa29, and Kamababa.
+    /// Fetch latest, authentic Gen-Z / North-East / 18+ Teen / College Indian intercourse videos across FsiBlog and Kamababa.
     pub async fn fetch_indian_videos(&self, query: &str, _count: u32, page: u32) -> Result<Vec<IndianVideo>> {
         let page_num = std::cmp::max(1, page);
         let search_page = (page_num - 1) % 2 + 1;
@@ -113,9 +116,9 @@ impl IndianClient {
                 }
             } else if clean_q.eq_ignore_ascii_case("hardcore")
                 || clean_q.eq_ignore_ascii_case("doggy-style")
-                || clean_q.eq_ignore_ascii_case("blowjob")
                 || clean_q.eq_ignore_ascii_case("couple")
                 || clean_q.eq_ignore_ascii_case("teen")
+                || clean_q.eq_ignore_ascii_case("college-sex")
             {
                 let cat_page = (page_num - 1) % 8 + 1;
                 if let Ok(cat_vids) = self.fetch_fsiblog_category(clean_q, cat_page).await {
@@ -140,13 +143,11 @@ impl IndianClient {
             v
         };
 
-        let (fsi_res, kb29_res, kb_res) = tokio::join!(
+        let (fsi_res, kb_res) = tokio::join!(
             fetch_fsiblog_fut,
-            self.fetch_kamababa29(clean_q, page_num),
             self.fetch_kamababa_cam(clean_q, page_num),
         );
 
-        let kb29_vids = kb29_res.unwrap_or_default();
         let kb_vids = kb_res.unwrap_or_default();
 
         // Filter query-specific results per source so we can interleave multi-site results cleanly
@@ -168,17 +169,13 @@ impl IndianClient {
         };
 
         let fsi_clean = filter_unique_sorted(fsi_res);
-        let kb29_clean = filter_unique_sorted(kb29_vids);
         let kb_clean = filter_unique_sorted(kb_vids);
 
-        // Interleave across FsiBlog, Kamababa29, and Kamababa so each tick mixes top Indian MMS portals
+        // Interleave across FsiBlog and Kamababa.cam so each tick mixes portals
         let mut filtered: Vec<IndianVideo> = Vec::new();
-        let max_len = fsi_clean.len().max(kb29_clean.len()).max(kb_clean.len());
+        let max_len = fsi_clean.len().max(kb_clean.len());
         for i in 0..max_len {
             if let Some(v) = fsi_clean.get(i) {
-                filtered.push(v.clone());
-            }
-            if let Some(v) = kb29_clean.get(i) {
                 filtered.push(v.clone());
             }
             if let Some(v) = kb_clean.get(i) {
@@ -189,19 +186,19 @@ impl IndianClient {
         // 2. Append supplemental matches AFTER query-specific results only if query had < 4 matches
         if filtered.len() < 4 {
             let cat_page = (page_num - 1) % 8 + 1;
-            let (teen_r, hc_r, doggy_r, latest_r, kb29_mms_r) = tokio::join!(
-                self.fetch_fsiblog_category("teen", cat_page),
+            let (hc_r, doggy_r, college_sex_r, teen_r, latest_r) = tokio::join!(
                 self.fetch_fsiblog_category("hardcore", cat_page),
                 self.fetch_fsiblog_category("doggy-style", cat_page),
+                self.fetch_fsiblog_category("college-sex", cat_page),
+                self.fetch_fsiblog_category("teen", cat_page),
                 self.fetch_fsiblog_latest(cat_page),
-                self.fetch_kamababa29("latest", cat_page),
             );
             let mut supplemental: Vec<IndianVideo> = Vec::new();
-            if let Ok(v) = teen_r { supplemental.extend(v); }
             if let Ok(v) = hc_r { supplemental.extend(v); }
             if let Ok(v) = doggy_r { supplemental.extend(v); }
+            if let Ok(v) = college_sex_r { supplemental.extend(v); }
+            if let Ok(v) = teen_r { supplemental.extend(v); }
             if let Ok(v) = latest_r { supplemental.extend(v); }
-            if let Ok(v) = kb29_mms_r { supplemental.extend(v); }
             filtered.extend(filter_unique_sorted(supplemental));
         }
 
@@ -491,6 +488,7 @@ impl IndianClient {
     }
 
     /// Scrape HD/4K Indian MMS videos from Kamababa29 (`kamababa29.com`).
+    #[allow(dead_code)]
     pub async fn fetch_kamababa29(&self, query: &str, page: u32) -> Result<Vec<IndianVideo>> {
         let p = std::cmp::max(1, page);
         let q = query.trim().to_lowercase();
@@ -961,16 +959,29 @@ pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
         return false;
     }
 
-    // 2f. Solo / self-touching / striptease / bath-only / accidental-slip blacklist:
+    // 2f. Solo / self-touching / striptease / bath-only / gallery / accidental-slip blacklist:
     const SOLO_TEASE_BLACKLIST: &[&str] = &[
         "fingering", "rubbing", "masturbating", "masturbation", "selfie",
         "dildo", "dildoing", "solo", "striptease", "stripping", "bathing",
         "bath video", "shower", "nude dance", "on her own", "by herself",
         "pressing", "squeezing", "undressing", "topless", "braless",
         "boob slip", "boobslip", "nip slip", "accidental", "cam show", "camshow",
+        "nude pics", "pics and", "/pictures-",
     ];
 
     if SOLO_TEASE_BLACKLIST.iter().any(|&w| combined.contains(w)) {
+        return false;
+    }
+
+    // 2g. Oral-only / blowjob / handjob blacklist (focus strictly on full intercourse / fuck videos):
+    const ORAL_BLACKLIST: &[&str] = &[
+        "blowjob", "blow job", "sucking", "dick suck", "cock suck", "sucks dick",
+        "sucks cock", "suck dick", "deepthroat", "deep throat", "handjob", "hand job",
+        "titjob", "boobjob", "footjob", "cum in mouth", "mouthfuck", "facefuck",
+        "oral sex", "/blowjob/", "facial",
+    ];
+
+    if ORAL_BLACKLIST.iter().any(|&w| combined.contains(w)) {
         return false;
     }
 
@@ -988,7 +999,7 @@ pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
 
     // 4. Aunty / Mature / Married / Scripted family roleplay blacklist:
     const AUNTY_MATURE_FAMILY_BLACKLIST: &[&str] = &[
-        "aunty", "auntie", "aunt", "bhabhi", "bhabi", "devar", "saali", "sali ",
+        "aunty", "auntie", "aunt", "bhabhi", "bhabi", "bhahi", "devar", "saali", "sali ",
         "chachi", "sasur", "bahu", "jija", "mature", "old lady", "old woman",
         "granny", "milf", "cougar", "housewife", "married", "lady", "ladies",
         "stepmom", "stepmother", "step", "family", "husband", "wife",
@@ -1061,12 +1072,12 @@ pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
         return false;
     }
 
-    // 9. Partner action or live video call requirement: MUST be couple/intercourse/oral action OR live video call (solo rubbing/fingering still rejected above)
+    // 9. Penetrative intercourse or live video call requirement (no solo or blowjob-only clips):
     const PARTNER_ACTION_IDENTIFIERS: &[&str] = &[
-        "fuck", "fucking", "fucked", "blowjob", "sucking", "riding",
+        "fuck", "fucking", "fucked", "riding",
         "doggy", "missionary", "cowgirl", "hardcore", "creampie",
-        "facial", "cumshot", "deepthroat", "threesome", "chudai", "choda",
-        "backshot", "rimjob",
+        "threesome", "chudai", "choda",
+        "backshot", "pounded", "pounding", "banged", "banging",
     ];
     const PARTNER_EXACT_WORDS: &[&str] = &["sex", "rides"];
     const VIDEO_CALL_IDENTIFIERS: &[&str] = &[
@@ -1141,12 +1152,18 @@ mod tests {
         assert!(!is_authentic_real_indian_mms("Dark skin Indian girl fucking mms", ""));
         assert!(is_authentic_real_indian_mms("Emotional Indian college girlfriend sex video", ""));
 
-        // Video call clips should be KEPT unless solo rubbing/fingering, Bengali, or South Indian
+        // Video call clips should be KEPT unless solo rubbing/fingering, blowjob-only, Bengali, or South Indian
         assert!(is_authentic_real_indian_mms("Assamese girl video call sex", ""));
-        assert!(is_authentic_real_indian_mms("20yo slim Punjabi girlfriend blowjob on video call", ""));
         assert!(is_authentic_real_indian_mms("Cute Indian teen nudes on video call with lover", ""));
         assert!(is_authentic_real_indian_mms("19yo virgin pussy girl is naked on live video call", "https://www.fsiblogmms.com/teen/19yo-virgin-pussy-girl-is-naked-on/"));
         assert!(!is_authentic_real_indian_mms("19yo Indian teen nude fingering on video call", ""));
+        assert!(!is_authentic_real_indian_mms("20yo slim Punjabi girlfriend blowjob on video call", ""));
+
+        // Oral-only / blowjob / deepthroat / handjob clips should be rejected
+        assert!(!is_authentic_real_indian_mms("Indian baddie dick sucking POV viral MMS shared online", ""));
+        assert!(!is_authentic_real_indian_mms("Indian busty girl blowjob to boyfriend and viral nude", ""));
+        assert!(!is_authentic_real_indian_mms("Naked girlfriend blowjob and taking cum in her mouth", ""));
+        assert!(!is_authentic_real_indian_mms("Desi girlfriend video", "https://www.fsiblogmms.com/blowjob/some-clip/"));
 
         // Bengali / Bangla / Bangladesh / Kolkata clips should be rejected
         assert!(!is_authentic_real_indian_mms("Chamet Bengali girl sex on video call", ""));
@@ -1175,12 +1192,13 @@ mod tests {
         assert!(!is_authentic_real_indian_mms("Posh Indian girl fingering pussy in nude viral MMS", ""));
         assert!(!is_authentic_real_indian_mms("Anupama Swathi private cam show with accidental boob slip", ""));
         assert!(!is_authentic_real_indian_mms("Sexy Indian Girl shows her pussy, asshole, and Boobs", ""));
+        assert!(!is_authentic_real_indian_mms("Kamababa Porn Videos: Desi Bhahi Fuck By Neighbour", ""));
+        assert!(!is_authentic_real_indian_mms("Cute girlfriend nude pics and sex videos exposed", "https://www.fsiblogmms.com/pictures-indian-sex/cute-girlfriend-nude-pics-and-sex/"));
 
-        // Genuine Gen-Z / North-East / College couple sex MMS should be accepted
+        // Genuine Gen-Z / North-East / College couple intercourse MMS should be accepted
         assert!(is_authentic_real_indian_mms("Young Indian baddie in doggy sex position video update", ""));
         assert!(is_authentic_real_indian_mms("Small boobs Nepali girlfriend hardcore hairy pussy sex", ""));
         assert!(is_authentic_real_indian_mms("Girlfriend hard fucking in missionary style with lover", ""));
-        assert!(is_authentic_real_indian_mms("Indian baddie dick sucking POV viral MMS shared online", ""));
         assert!(is_authentic_real_indian_mms("Girlfriend sex video shared in disappearing mode to friend", ""));
         assert!(is_authentic_real_indian_mms("21yo girl threesome sex with lovers at home during studies", "https://www.fsiblogmms.com/college-sex/21yo-girl-threesome-sex-with-lovers-at/"));
         assert!(is_authentic_real_indian_mms("Cute Tripura girl rides dick of boyfriend viral MMS", ""));
@@ -1204,16 +1222,6 @@ mod tests {
     #[tokio::test]
     async fn test_fetch_kamababa_portals() {
         let client = IndianClient::new().expect("Failed to initialize IndianClient");
-        if let Ok(kb29) = client.fetch_kamababa29("latest", 1).await {
-            println!("fetch_kamababa29('latest', 1) -> {} items", kb29.len());
-            assert!(!kb29.is_empty(), "Expected kamababa29 videos");
-            if let Some(first) = kb29.first() {
-                let mp4 = client.get_mp4_url(&first.url).await.expect("kamababa29 get_mp4_url failed");
-                println!("  kb29[0]: {} -> {}", first.title, mp4);
-                assert!(mp4.contains(".mp4"));
-                assert!(client.check_mp4_quality(&mp4).await.unwrap_or(false));
-            }
-        }
         if let Ok(kb) = client.fetch_kamababa_cam("latest", 1).await {
             println!("fetch_kamababa_cam('latest', 1) -> {} items", kb.len());
             assert!(!kb.is_empty(), "Expected kamababa.cam videos");
