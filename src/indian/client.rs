@@ -443,28 +443,30 @@ impl IndianClient {
         self.fetch_fsiblog_category("college", page).await
     }
 
-    /// Check MP4 quality via URL inspection and fast HTTP HEAD `Content-Length` check (>= 2 MB).
-    /// Rejects tiny, heavily compressed low-quality clips (< 2 MB or 144p/240p/360p paths).
+    /// Check MP4 availability via fast HTTP HEAD check (allows compressed/low-quality MMS >= 100 KB,
+    /// rejects only dead 404/410 links or tiny corrupt placeholder files < 100 KB).
     pub async fn check_mp4_quality(&self, mp4_url: &str) -> Result<bool> {
         let lower = mp4_url.to_lowercase();
-        if lower.contains("144p") || lower.contains("240p") || lower.contains("360p") {
-            return Ok(false);
-        }
         let mut req = self.http.head(mp4_url);
         if lower.contains("fsiblog") {
             let domain = if lower.contains("fsiblogxx") { "fsiblogxx.com" } else { "fsiblogmms.com" };
             req = req
                 .header("Referer", format!("https://www.{}/", domain))
                 .header("Origin", format!("https://www.{}", domain));
+        } else if lower.contains("kamababa.cam") {
+            req = req.header("Referer", "https://kamababa.cam/");
         }
         if let Ok(resp) = req.send().await {
-            if !resp.status().is_success() {
+            let status = resp.status();
+            if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
                 return Ok(false);
             }
-            if let Some(len) = resp.content_length() {
-                // Reject tiny/low-bitrate clips under 2 MB
-                if len < 2 * 1024 * 1024 {
-                    return Ok(false);
+            if status.is_success() {
+                if let Some(len) = resp.content_length() {
+                    // Reject only corrupt/empty placeholder files under 100 KB
+                    if len < 100 * 1024 {
+                        return Ok(false);
+                    }
                 }
             }
         }
@@ -949,15 +951,7 @@ pub fn is_authentic_real_indian_mms(title: &str, tags_text: &str) -> bool {
         return false;
     }
 
-    // 2e. Low-quality video tag blacklist:
-    const LOW_QUALITY_BLACKLIST: &[&str] = &[
-        "low quality", "low-quality", "240p", "144p", "360p", "blurry",
-        "blurred", "pixelated", "potato", "low res", "low-res",
-    ];
-
-    if LOW_QUALITY_BLACKLIST.iter().any(|&w| combined.contains(w)) {
-        return false;
-    }
+    // (Low-quality / compressed clips are allowed so the 10-minute feed always has enough videos.)
 
     // 2f. Solo / self-touching / striptease / bath-only / gallery / accidental-slip blacklist:
     const SOLO_TEASE_BLACKLIST: &[&str] = &[
@@ -1182,8 +1176,8 @@ mod tests {
         assert!(!is_authentic_real_indian_mms("17yo Indian teen sex video", ""));
         assert!(!is_authentic_real_indian_mms("Indian school girl sex video", ""));
 
-        // Low-quality & solo rubbing/fingering/tease clips should be rejected
-        assert!(!is_authentic_real_indian_mms("Low quality 240p Indian girl sex video", ""));
+        // Low-quality / mobile-compressed intercourse clips should be ACCEPTED, while solo rubbing/fingering/tease remain rejected
+        assert!(is_authentic_real_indian_mms("Low quality 240p Indian girl sex video", ""));
         assert!(!is_authentic_real_indian_mms("Painful pussy fingering of horny girlfriend by her boyfriend", ""));
         assert!(!is_authentic_real_indian_mms("Northeast girl huge boobs show and pussy rubbing", ""));
         assert!(!is_authentic_real_indian_mms("Big boobs Tripura girl taking her topless viral selfie", ""));

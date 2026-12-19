@@ -25,6 +25,10 @@ static HYDRATED_CHANNELS: LazyLock<RwLock<HashSet<u64>>> =
 static RECENT_TELEGRAM_POSTED: LazyLock<RwLock<HashSet<String>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
 
+/// Cache of unplayable/missing-MP4 video IDs so ticks don't re-fetch broken pages repeatedly
+static UNPLAYABLE_VIDEO_CACHE: LazyLock<RwLock<HashSet<String>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
+
 /// Rolling 24h guard for server-relayed Telegram uploads (protects Render's 5 GB/month limit when no Cloudflare Worker is set)
 static DAILY_RELAY_DAY: AtomicU64 = AtomicU64::new(0);
 static DAILY_RELAY_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -181,10 +185,27 @@ async fn tick_with_query(
 }
 
 async fn resolve_verified_mp4(client: &IndianClient, video: &IndianVideo) -> Option<String> {
+    let cache_key = video.id.trim().to_lowercase();
+    if let Ok(bad) = UNPLAYABLE_VIDEO_CACHE.read() {
+        if bad.contains(&cache_key) {
+            return None;
+        }
+    }
+
+    let mark_unplayable = |key: &str| {
+        if let Ok(mut bad) = UNPLAYABLE_VIDEO_CACHE.write() {
+            if bad.len() > 2000 {
+                bad.clear();
+            }
+            bad.insert(key.to_string());
+        }
+    };
+
     let mp4_url = if let Some(mp4) = &video.direct_mp4 {
         if mp4.starts_with("http") {
             mp4.clone()
         } else {
+            mark_unplayable(&cache_key);
             return None;
         }
     } else {
@@ -192,6 +213,7 @@ async fn resolve_verified_mp4(client: &IndianClient, video: &IndianVideo) -> Opt
             Ok(mp4) if mp4.starts_with("http") && (mp4.contains(".mp4") || mp4.contains(".m3u8")) => mp4,
             _ => {
                 warn!("Skipping unverified/non-video Indian entry: {} ({})", video.title, video.url);
+                mark_unplayable(&cache_key);
                 return None;
             }
         }
@@ -200,7 +222,8 @@ async fn resolve_verified_mp4(client: &IndianClient, video: &IndianVideo) -> Opt
     match client.check_mp4_quality(&mp4_url).await {
         Ok(true) => Some(mp4_url),
         _ => {
-            warn!("Skipping low-quality/small (< 2MB) Indian entry: {} ({})", video.title, mp4_url);
+            warn!("Skipping unplayable/dead Indian entry (< 100KB or 404): {} ({})", video.title, mp4_url);
+            mark_unplayable(&cache_key);
             None
         }
     }
