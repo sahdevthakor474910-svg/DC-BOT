@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
@@ -20,6 +20,10 @@ static RECENT_POSTED: LazyLock<RwLock<HashSet<String>>> =
 /// Tracks Discord channels whose recent message history has already been hydrated after startup
 static HYDRATED_CHANNELS: LazyLock<RwLock<HashSet<u64>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
+
+/// Ensures startup auto-discovery & state-channel hydration run at least once per process
+static STARTUP_HYDRATED: AtomicBool = AtomicBool::new(false);
+static DISCOVERED_STATE_CH: LazyLock<RwLock<Option<u64>>> = LazyLock::new(|| RwLock::new(None));
 
 /// Separate in-memory deduplication set for Telegram channel posts
 static RECENT_TELEGRAM_POSTED: LazyLock<RwLock<HashSet<String>>> =
@@ -113,6 +117,10 @@ pub async fn run(data: Data, http: Arc<serenity::Http>) {
     let mut tick_idx: usize = ((now_secs / 600) % 100) as usize;
 
     loop {
+        if !STARTUP_HYDRATED.swap(true, Ordering::SeqCst) {
+            hydrate_startup_state(&data, &http).await;
+        }
+
         let has_discord_target = queries::get_all_guild_configs(&data.db)
             .await
             .map(|c| c.iter().any(|g| g.indian_channel_id.is_some()))
@@ -124,10 +132,10 @@ pub async fn run(data: Data, http: Arc<serenity::Http>) {
             continue;
         }
 
-        // Always prioritize newest page (1), advancing to 2..=10 only if page 1 items were already seen
+        // Always prioritize newest page (1), stepping up to page 25 if earlier pages were already seen
         let mut posted_any = false;
-        for page in 1..=10 {
-            for offset in 0..6 {
+        for page in 1..=25 {
+            for offset in 0..10 {
                 let query = INDIAN_SEARCHES[(tick_idx + offset) % INDIAN_SEARCHES.len()];
                 match tick_with_query(&data, &http, &client, query, page, false).await {
                     Ok(n) if n > 0 => {
@@ -142,6 +150,10 @@ pub async fn run(data: Data, http: Arc<serenity::Http>) {
             if posted_any {
                 break;
             }
+        }
+
+        if !posted_any {
+            warn!("🇮🇳 Indian tick finished with 0 unseen playable videos across pages 1..=25 (tick {})", tick_idx);
         }
 
         tick_idx = tick_idx.wrapping_add(1);
@@ -373,6 +385,7 @@ async fn is_discord_already_seen(
 
 async fn post_to_telegram(
     data: &Data,
+    http: &Arc<serenity::Http>,
     client: &IndianClient,
     videos: &[IndianVideo],
     force: bool,
@@ -382,6 +395,7 @@ async fn post_to_telegram(
     };
 
     let mut posted_tg = 0usize;
+    let mut newly_posted_keys: Vec<String> = Vec::new();
     for video in videos {
         if posted_tg >= 2 {
             break;
@@ -521,11 +535,16 @@ async fn post_to_telegram(
                 if let Err(e) = queries::mark_telegram_seen(&data.db, &video.id).await {
                     error!("DB error marking seen_telegram: {}", e);
                 }
+                newly_posted_keys.push(video.id.trim().to_lowercase());
                 if !norm_title.is_empty() {
-                    let _ = queries::mark_telegram_seen(&data.db, &format!("title:{}", norm_title)).await;
+                    let tkey = format!("title:{}", norm_title);
+                    let _ = queries::mark_telegram_seen(&data.db, &tkey).await;
+                    newly_posted_keys.push(tkey);
                 }
                 if !mp4_file.is_empty() {
-                    let _ = queries::mark_telegram_seen(&data.db, &format!("mp4:{}", mp4_file)).await;
+                    let mkey = format!("mp4:{}", mp4_file);
+                    let _ = queries::mark_telegram_seen(&data.db, &mkey).await;
+                    newly_posted_keys.push(mkey);
                 }
                 posted_tg += 1;
             }
@@ -539,6 +558,10 @@ async fn post_to_telegram(
                 }
             }
         }
+    }
+
+    if !newly_posted_keys.is_empty() {
+        persist_telegram_state_keys(http, &newly_posted_keys).await;
     }
 
     posted_tg
@@ -583,7 +606,7 @@ async fn hydrate_channel_seen_history(
     let mut hydrated_count = 0usize;
     let mut before_id: Option<serenity::MessageId> = None;
 
-    for _batch in 0..5 {
+    for _batch in 0..10 {
         let mut req = serenity::GetMessages::new().limit(100);
         if let Some(id) = before_id {
             req = req.before(id);
@@ -704,6 +727,123 @@ async fn hydrate_channel_seen_history(
     }
 }
 
+/// On startup, auto-discover any Indian Discord channels (even if ephemeral SQLite reset wiped guild_config)
+/// and load any persistent Telegram seen-state messages (`TELEGRAM_STATE_CHANNEL_ID` or `#telegram-state`).
+async fn hydrate_startup_state(data: &Data, http: &Arc<serenity::Http>) {
+    // 1. Discover Discord state channel (`TELEGRAM_STATE_CHANNEL_ID` or `#telegram-state` / `#bot-state`)
+    let mut state_ch_id: Option<u64> = data
+        .config
+        .telegram_state_channel_id
+        .trim()
+        .parse::<u64>()
+        .ok();
+
+    let db_configs = queries::get_all_guild_configs(&data.db).await.unwrap_or_default();
+    let has_configured_indian = db_configs.iter().any(|c| c.indian_channel_id.is_some());
+
+    if let Ok(guilds) = http.get_guilds(None, None).await {
+        for g in guilds {
+            let Ok(channels) = g.id.channels(http).await else {
+                continue;
+            };
+            let guild_str = g.id.get().to_string();
+            for (ch_id, ch) in channels {
+                let name = ch.name.to_lowercase();
+                if state_ch_id.is_none() && (name == "telegram-state" || name == "bot-state") {
+                    state_ch_id = Some(ch_id.get());
+                }
+                if !has_configured_indian
+                    && (name.contains("indian") || name.contains("desi") || name.contains("mms"))
+                {
+                    if let Ok(msgs) = ch_id.messages(http, serenity::GetMessages::new().limit(10)).await {
+                        let is_indian_ch = msgs.iter().any(|m| {
+                            m.author.bot
+                                && m.embeds.iter().any(|e| {
+                                    e.url.as_deref().unwrap_or("").contains("source=indian")
+                                })
+                        });
+                        if is_indian_ch {
+                            let ch_str = ch_id.get().to_string();
+                            let _ = queries::set_indian_channel(&data.db, &guild_str, Some(&ch_str)).await;
+                            hydrate_channel_seen_history(data, http, ch_id, &guild_str).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(sid) = state_ch_id {
+        if let Ok(mut w) = DISCOVERED_STATE_CH.write() {
+            *w = Some(sid);
+        }
+        let ch = serenity::ChannelId::new(sid);
+        let mut before_id: Option<serenity::MessageId> = None;
+        let mut loaded = 0usize;
+        for _ in 0..10 {
+            let mut req = serenity::GetMessages::new().limit(100);
+            if let Some(id) = before_id {
+                req = req.before(id);
+            }
+            let Ok(msgs) = ch.messages(http, req).await else {
+                break;
+            };
+            if msgs.is_empty() {
+                break;
+            }
+            before_id = msgs.last().map(|m| m.id);
+            let fetched = msgs.len();
+            for m in msgs {
+                if !m.author.bot || !m.content.starts_with("TG_SEEN:") {
+                    continue;
+                }
+                let payload = m.content.trim_start_matches("TG_SEEN:");
+                for raw_key in payload.split('\n').flat_map(|l| l.split(',')) {
+                    let key = raw_key.trim();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    if let Ok(mut tg) = RECENT_TELEGRAM_POSTED.write() {
+                        tg.insert(key.to_lowercase());
+                        if let Some(stripped) = key.strip_prefix("title:") {
+                            tg.insert(format!("t:{}", stripped));
+                        } else if let Some(stripped) = key.strip_prefix("mp4:") {
+                            tg.insert(format!("f:{}", stripped));
+                        }
+                    }
+                    let _ = queries::mark_telegram_seen(&data.db, key).await;
+                    loaded += 1;
+                }
+            }
+            if fetched < 100 {
+                break;
+            }
+        }
+        if loaded > 0 {
+            info!("📱 Hydrated {} persistent Telegram seen key(s) from Discord state channel {}", loaded, sid);
+        }
+    }
+}
+
+async fn persist_telegram_state_keys(http: &Arc<serenity::Http>, keys: &[String]) {
+    let ch_opt = DISCOVERED_STATE_CH.read().ok().and_then(|r| *r);
+    let Some(ch_id) = ch_opt else {
+        return;
+    };
+    let clean: Vec<&str> = keys
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean.is_empty() {
+        return;
+    }
+    let body = format!("TG_SEEN:{}", clean.join(","));
+    if body.len() <= 1900 {
+        let _ = serenity::ChannelId::new(ch_id).say(http, body).await;
+    }
+}
+
 async fn post_videos(
     data: &Data,
     http: &Arc<serenity::Http>,
@@ -711,6 +851,10 @@ async fn post_videos(
     videos: &[IndianVideo],
     force: bool,
 ) -> Result<usize> {
+    if !force && !STARTUP_HYDRATED.swap(true, Ordering::SeqCst) {
+        hydrate_startup_state(data, http).await;
+    }
+
     let configs = queries::get_all_guild_configs(&data.db).await?;
 
     // Deduplicate target channels so a channel is NEVER posted to twice in the same tick across guilds
@@ -744,7 +888,7 @@ async fn post_videos(
     }
 
     // Post once per video to Telegram (independent of Discord guild count)
-    let tg_total = post_to_telegram(data, client, videos, force).await;
+    let tg_total = post_to_telegram(data, http, client, videos, force).await;
 
     if relevant.is_empty() {
         return Ok(tg_total);

@@ -2,18 +2,19 @@ use anyhow::Result;
 
 use super::models::IndianVideo;
 
-/// Dedicated Indian MMS search categories and terms rotated across ticks (Hardcore fuck, Doggy-style, 18+ Teen, Cowgirl, Missionary, Video Call, North-East, & College sex prioritized — no blowjob-only clips).
+/// Dedicated Indian MMS search categories and terms rotated across ticks (Latest 2026, Hardcore, Doggy-style, College sex, 18+ Teen, Cowgirl, Missionary, Video Call, & North-East prioritized — no blowjob-only clips).
 pub const INDIAN_SEARCHES: &[&str] = &[
+    "latest",
     "hardcore",
     "doggy-style",
-    "teen",
-    "19yo",
+    "college-sex",
+    "couple",
     "cowgirl",
     "missionary",
     "riding",
-    "college-sex",
+    "teen",
+    "19yo",
     "video call",
-    "latest",
     "north east",
     "baddie",
     "tripura",
@@ -21,7 +22,6 @@ pub const INDIAN_SEARCHES: &[&str] = &[
     "college",
     "manipuri",
     "nepali",
-    "couple",
     "snapchat",
     "disappearing",
     "college girl",
@@ -104,14 +104,12 @@ impl IndianClient {
     /// Fetch latest, authentic Gen-Z / North-East / 18+ Teen / College Indian intercourse videos across FsiBlog and Kamababa.
     pub async fn fetch_indian_videos(&self, query: &str, _count: u32, page: u32) -> Result<Vec<IndianVideo>> {
         let page_num = std::cmp::max(1, page);
-        let search_page = (page_num - 1) % 2 + 1;
         let clean_q = if query.trim().is_empty() { "latest" } else { query.trim() };
 
         let fetch_fsiblog_fut = async {
             let mut v: Vec<IndianVideo> = Vec::new();
             if clean_q.eq_ignore_ascii_case("latest") {
-                let latest_page = (page_num - 1) % 8 + 1;
-                if let Ok(latest_vids) = self.fetch_fsiblog_latest(latest_page).await {
+                if let Ok(latest_vids) = self.fetch_fsiblog_latest(page_num).await {
                     v.extend(latest_vids);
                 }
             } else if clean_q.eq_ignore_ascii_case("hardcore")
@@ -120,24 +118,22 @@ impl IndianClient {
                 || clean_q.eq_ignore_ascii_case("teen")
                 || clean_q.eq_ignore_ascii_case("college-sex")
             {
-                let cat_page = (page_num - 1) % 8 + 1;
-                if let Ok(cat_vids) = self.fetch_fsiblog_category(clean_q, cat_page).await {
+                if let Ok(cat_vids) = self.fetch_fsiblog_category(clean_q, page_num).await {
                     v.extend(cat_vids);
                 }
                 if clean_q.eq_ignore_ascii_case("teen") {
-                    if let Ok(next_cat) = self.fetch_fsiblog_category("teen", cat_page + 1).await {
+                    if let Ok(next_cat) = self.fetch_fsiblog_category("teen", page_num + 1).await {
                         v.extend(next_cat);
                     }
                 }
             } else if clean_q.eq_ignore_ascii_case("college") || clean_q.eq_ignore_ascii_case("college mms") {
-                let college_page = (page_num - 1) % 5 + 1;
-                if let Ok(cat_college) = self.fetch_fsiblog_category_college(college_page).await {
+                if let Ok(cat_college) = self.fetch_fsiblog_category_college(page_num).await {
                     v.extend(cat_college);
                 }
-                if let Ok(fsi_videos) = self.fetch_fsiblog(clean_q, search_page).await {
+                if let Ok(fsi_videos) = self.fetch_fsiblog(clean_q, page_num).await {
                     v.extend(fsi_videos);
                 }
-            } else if let Ok(fsi_videos) = self.fetch_fsiblog(clean_q, search_page).await {
+            } else if let Ok(fsi_videos) = self.fetch_fsiblog(clean_q, page_num).await {
                 v.extend(fsi_videos);
             }
             v
@@ -185,13 +181,12 @@ impl IndianClient {
 
         // 2. Append supplemental matches AFTER query-specific results only if query had < 4 matches
         if filtered.len() < 4 {
-            let cat_page = (page_num - 1) % 8 + 1;
             let (hc_r, doggy_r, college_sex_r, teen_r, latest_r) = tokio::join!(
-                self.fetch_fsiblog_category("hardcore", cat_page),
-                self.fetch_fsiblog_category("doggy-style", cat_page),
-                self.fetch_fsiblog_category("college-sex", cat_page),
-                self.fetch_fsiblog_category("teen", cat_page),
-                self.fetch_fsiblog_latest(cat_page),
+                self.fetch_fsiblog_category("hardcore", page_num),
+                self.fetch_fsiblog_category("doggy-style", page_num),
+                self.fetch_fsiblog_category("college-sex", page_num),
+                self.fetch_fsiblog_category("teen", page_num),
+                self.fetch_fsiblog_latest(page_num),
             );
             let mut supplemental: Vec<IndianVideo> = Vec::new();
             if let Ok(v) = hc_r { supplemental.extend(v); }
@@ -571,11 +566,10 @@ impl IndianClient {
             }
         } else {
             let encoded = q.replace(' ', "+");
-            let sp = (p - 1) % 2 + 1;
-            if sp == 1 {
+            if p == 1 {
                 format!("https://kamababa.cam/?s={}", encoded)
             } else {
-                format!("https://kamababa.cam/page/{}/?s={}", sp, encoded)
+                format!("https://kamababa.cam/page/{}/?s={}", p, encoded)
             }
         };
 

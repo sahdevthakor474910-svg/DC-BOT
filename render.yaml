@@ -24,3 +24,5 @@ services:
         sync: false
       - key: TELEGRAM_MEDIA_PROXY_URL
         sync: false
+      - key: TELEGRAM_STATE_CHANNEL_ID
+        sync: false

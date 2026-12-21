@@ -32,6 +32,9 @@ pub struct AppConfig {
     /// Allow downloading & uploading raw MP4 attachments directly to Discord (`false` by default
     /// to protect Render's 5 GB monthly bandwidth limit).
     pub discord_upload_mp4_attachments: bool,
+    /// Optional Discord channel ID used as a free persistent seen-history store for Telegram
+    /// across ephemeral Render deploys (`TELEGRAM_STATE_CHANNEL_ID` / `STATE_CHANNEL_ID`).
+    pub telegram_state_channel_id: String,
 }
 
 impl AppConfig {
@@ -105,6 +108,7 @@ impl AppConfig {
             discord_upload_mp4_attachments: env::var("DISCORD_UPLOAD_MP4_ATTACHMENTS")
                 .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
                 .unwrap_or(false),
+            telegram_state_channel_id: first_env(&["TELEGRAM_STATE_CHANNEL_ID", "STATE_CHANNEL_ID"]),
         })
     }
 }
