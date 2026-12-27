@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
@@ -24,6 +24,9 @@ static HYDRATED_CHANNELS: LazyLock<RwLock<HashSet<u64>>> =
 /// Ensures startup auto-discovery & state-channel hydration run at least once per process
 static STARTUP_HYDRATED: AtomicBool = AtomicBool::new(false);
 static DISCOVERED_STATE_CH: LazyLock<RwLock<Option<u64>>> = LazyLock::new(|| RwLock::new(None));
+/// Tracks the deepest page reached so ticks don't waste time re-scanning dozens of already-posted pages
+static RESUME_PAGE: AtomicUsize = AtomicUsize::new(2);
+static LAST_PAGE_RESET_BUCKET: AtomicU64 = AtomicU64::new(0);
 
 /// Separate in-memory deduplication set for Telegram channel posts
 static RECENT_TELEGRAM_POSTED: LazyLock<RwLock<HashSet<String>>> =
@@ -132,28 +135,57 @@ pub async fn run(data: Data, http: Arc<serenity::Http>) {
             continue;
         }
 
-        // Always prioritize newest page (1), stepping up to page 25 if earlier pages were already seen
+        // Periodically reset deep cursor every 6 hours to catch newly seen slots across pages 2..=120
+        let now_bucket = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            / (6 * 3600);
+        if LAST_PAGE_RESET_BUCKET.swap(now_bucket, Ordering::Relaxed) != now_bucket {
+            RESUME_PAGE.store(2, Ordering::Relaxed);
+        }
+
+        // 1. Always check page 1 first across fresh top categories for newest uploads
         let mut posted_any = false;
-        for page in 1..=25 {
-            for offset in 0..10 {
-                let query = INDIAN_SEARCHES[(tick_idx + offset) % INDIAN_SEARCHES.len()];
-                match tick_with_query(&data, &http, &client, query, page, false).await {
-                    Ok(n) if n > 0 => {
-                        info!("🇮🇳 Posted {} Indian MMS video(s) for query '{}' (page {})", n, query, page);
-                        posted_any = true;
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(e) => error!("Indian MMS task error for query '{}': {:#}", query, e),
+        for offset in 0..10 {
+            let query = INDIAN_SEARCHES[(tick_idx + offset) % INDIAN_SEARCHES.len()];
+            match tick_with_query(&data, &http, &client, query, 1, false).await {
+                Ok(n) if n > 0 => {
+                    info!("🇮🇳 Posted {} Indian MMS video(s) for query '{}' (page 1)", n, query);
+                    posted_any = true;
+                    break;
                 }
+                Ok(_) => {}
+                Err(e) => error!("Indian MMS task error for query '{}': {:#}", query, e),
             }
-            if posted_any {
-                break;
+        }
+
+        // 2. If page 1 is already seen, jump directly to deep cursor RESUME_PAGE..=120 (wrapping 2..start)
+        if !posted_any {
+            let start_p = (RESUME_PAGE.load(Ordering::Relaxed) as u32).clamp(2, 120);
+            let page_order = (start_p..=120).chain(2..start_p);
+            for page in page_order {
+                for offset in 0..8 {
+                    let query = INDIAN_SEARCHES[(tick_idx + offset) % INDIAN_SEARCHES.len()];
+                    match tick_with_query(&data, &http, &client, query, page, false).await {
+                        Ok(n) if n > 0 => {
+                            info!("🇮🇳 Posted {} Indian MMS video(s) for query '{}' (page {})", n, query, page);
+                            RESUME_PAGE.store(page as usize, Ordering::Relaxed);
+                            posted_any = true;
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(e) => error!("Indian MMS task error for query '{}': {:#}", query, e),
+                    }
+                }
+                if posted_any {
+                    break;
+                }
             }
         }
 
         if !posted_any {
-            warn!("🇮🇳 Indian tick finished with 0 unseen playable videos across pages 1..=25 (tick {})", tick_idx);
+            warn!("🇮🇳 Indian tick finished with 0 unseen playable videos across pages 1..=120 (tick {})", tick_idx);
         }
 
         tick_idx = tick_idx.wrapping_add(1);
@@ -730,13 +762,16 @@ async fn hydrate_channel_seen_history(
 /// On startup, auto-discover any Indian Discord channels (even if ephemeral SQLite reset wiped guild_config)
 /// and load any persistent Telegram seen-state messages (`TELEGRAM_STATE_CHANNEL_ID` or `#telegram-state`).
 async fn hydrate_startup_state(data: &Data, http: &Arc<serenity::Http>) {
-    // 1. Discover Discord state channel (`TELEGRAM_STATE_CHANNEL_ID` or `#telegram-state` / `#bot-state`)
-    let mut state_ch_id: Option<u64> = data
-        .config
-        .telegram_state_channel_id
-        .trim()
-        .parse::<u64>()
-        .ok();
+    // 1. Discover Discord state channel (`TELEGRAM_STATE_CHANNEL_ID`, channel URL, or `#telegram-state` / `#bot-state`)
+    let raw_state_env = data.config.telegram_state_channel_id.trim();
+    let mut state_ch_id: Option<u64> = raw_state_env
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    if !raw_state_env.is_empty() && state_ch_id.is_none() {
+        warn!("⚠️ Invalid TELEGRAM_STATE_CHANNEL_ID format: '{}'", raw_state_env);
+    }
 
     let db_configs = queries::get_all_guild_configs(&data.db).await.unwrap_or_default();
     let has_configured_indian = db_configs.iter().any(|c| c.indian_channel_id.is_some());
@@ -780,13 +815,17 @@ async fn hydrate_startup_state(data: &Data, http: &Arc<serenity::Http>) {
         let ch = serenity::ChannelId::new(sid);
         let mut before_id: Option<serenity::MessageId> = None;
         let mut loaded = 0usize;
-        for _ in 0..10 {
+        for _ in 0..25 {
             let mut req = serenity::GetMessages::new().limit(100);
             if let Some(id) = before_id {
                 req = req.before(id);
             }
-            let Ok(msgs) = ch.messages(http, req).await else {
-                break;
+            let msgs = match ch.messages(http, req).await {
+                Ok(m) => m,
+                Err(e) => {
+                    warn!("⚠️ Failed reading Telegram state channel {}: {}", sid, e);
+                    break;
+                }
             };
             if msgs.is_empty() {
                 break;
@@ -819,9 +858,9 @@ async fn hydrate_startup_state(data: &Data, http: &Arc<serenity::Http>) {
                 break;
             }
         }
-        if loaded > 0 {
-            info!("📱 Hydrated {} persistent Telegram seen key(s) from Discord state channel {}", loaded, sid);
-        }
+        info!("📱 Telegram state channel {} active (hydrated {} persistent seen key(s))", sid, loaded);
+    } else {
+        info!("📱 No TELEGRAM_STATE_CHANNEL_ID or #telegram-state Discord channel found; Telegram dedup uses local SQLite only");
     }
 }
 
@@ -840,7 +879,9 @@ async fn persist_telegram_state_keys(http: &Arc<serenity::Http>, keys: &[String]
     }
     let body = format!("TG_SEEN:{}", clean.join(","));
     if body.len() <= 1900 {
-        let _ = serenity::ChannelId::new(ch_id).say(http, body).await;
+        if let Err(e) = serenity::ChannelId::new(ch_id).say(http, body).await {
+            warn!("⚠️ Failed saving seen state to Discord channel {}: {}", ch_id, e);
+        }
     }
 }
 

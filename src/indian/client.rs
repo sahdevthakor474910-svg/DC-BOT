@@ -2,9 +2,10 @@ use anyhow::Result;
 
 use super::models::IndianVideo;
 
-/// Dedicated Indian MMS search categories and terms rotated across ticks (Latest 2026, Hardcore, Doggy-style, College sex, 18+ Teen, Cowgirl, Missionary, Video Call, & North-East prioritized — no blowjob-only clips).
+/// Dedicated Indian MMS search categories and terms rotated across ticks (Latest 2026, MMS, Hardcore, Doggy-style, College sex, 18+ Teen, Cowgirl, Missionary, Video Call, & North-East prioritized — no blowjob-only clips).
 pub const INDIAN_SEARCHES: &[&str] = &[
     "latest",
+    "mms",
     "hardcore",
     "doggy-style",
     "college-sex",
@@ -117,6 +118,7 @@ impl IndianClient {
                 || clean_q.eq_ignore_ascii_case("couple")
                 || clean_q.eq_ignore_ascii_case("teen")
                 || clean_q.eq_ignore_ascii_case("college-sex")
+                || clean_q.eq_ignore_ascii_case("mms")
             {
                 if let Ok(cat_vids) = self.fetch_fsiblog_category(clean_q, page_num).await {
                     v.extend(cat_vids);
@@ -154,7 +156,7 @@ impl IndianClient {
                 .into_iter()
                 .filter(|v| {
                     let norm_title = normalize_title_key(&v.title);
-                    (v.date_key == 0 || v.date_key >= 20250101)
+                    (v.date_key == 0 || v.date_key >= 20230101)
                         && is_authentic_real_indian_mms(&v.title, &v.url)
                         && seen_ids.insert(v.id.to_lowercase())
                         && (norm_title.is_empty() || seen_titles.insert(norm_title))
